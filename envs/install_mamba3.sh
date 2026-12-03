@@ -4,6 +4,13 @@
 #
 # PyTorch 2.11.0 (cu128) + CUDA 12.8 nvcc + mamba_ssm (pinned commit) + causal-conv1d.
 # TileLang JITs the MIMO kernel for A100 (sm_80) and L4 (sm_89).
+# Works on Linux x86_64 and ARM (aarch64): tested on GH200 (sm_90, Isambard-AI).
+# The conda cuda-nvcc package brings its own gcc and sets CC/CXX on activation, so
+# an old system gcc doesn't matter.
+#
+# Optional overrides (set before running):
+#   TORCH_CUDA_ARCH_LIST  GPU architectures for torch extensions (default "8.0 8.9 9.0")
+#   MAX_JOBS              parallel compile jobs (default 16; more can run out of memory)
 #
 # mamba_ssm is pinned to commit 316ed60 (Apr 2026; reports version 2.3.1).
 # Later commits regressed the NON-varlen MIMO kernel latency ~2.7x (measured A/B
@@ -27,11 +34,12 @@ conda install -y -c nvidia/label/cuda-12.8.0 cuda-nvcc cuda-cudart-dev
 CONSTRAINTS=$(mktemp)
 printf 'torch==2.11.0\ntransformers==5.5.4\ntilelang==0.1.8\n' > "$CONSTRAINTS"
 export PIP_CONSTRAINT="$CONSTRAINTS"
-export TORCH_CUDA_ARCH_LIST="8.0 8.9"
+export TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-8.0 8.9 9.0}"
+export MAX_JOBS="${MAX_JOBS:-16}"
 
 # +cu128 wheel so torch's CUDA major matches the 12.8 nvcc at build time.
 pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
-pip install ninja setuptools packaging numpy joblib threadpoolctl
+pip install ninja setuptools packaging numpy joblib threadpoolctl h5py scikit-learn
 MAMBA_FORCE_BUILD=TRUE pip install --no-build-isolation --no-cache-dir \
     "git+https://github.com/state-spaces/mamba.git@316ed60"
 

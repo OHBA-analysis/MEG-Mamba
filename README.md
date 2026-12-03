@@ -23,6 +23,8 @@ The core environment is `mamba3` (PyTorch 2.11/cu128, `mamba_ssm` @ `316ed60`):
 bash envs/install_mamba3.sh
 ```
 
+The script works on Linux x86_64 and ARM (aarch64, e.g. GH200 on Isambard-AI). Build on a GPU node. Options are listed at the top of [install_mamba3.sh](envs/install_mamba3.sh).
+
 ## Loading the model
 
 The released model is `model/weights.pt` plus its architecture in `model/model_config.json`:
