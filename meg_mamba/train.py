@@ -123,6 +123,8 @@ def parse_args():
     p.add_argument("--no-resume", action="store_true",
                    help="start from scratch even if <run>/latest.pt exists")
     p.add_argument("--log-every", type=int, default=50)
+    p.add_argument("--num-workers", type=int, default=0,
+                   help="DataLoader worker processes assembling batches (0 = main process)")
     p.add_argument("--max-steps-per-epoch", type=int, default=0,
                    help="stop each epoch after this many steps (0 = full epoch); for smoke tests/benchmarks")
     p.add_argument("--max-val-batches", type=int, default=0,
@@ -177,6 +179,7 @@ def main():
         manifest, holdout_sessions,
         batch_size=args.batch_size,
         seq_len=args.seq_len,
+        num_workers=args.num_workers,
     )
 
     # Model
@@ -235,6 +238,7 @@ def main():
         if torch.cuda.is_available():
             torch.cuda.reset_peak_memory_stats()
         run_ce, run_top1, gnorm_sum, gnorm_max = 0.0, 0.0, 0.0, 0.0
+        t_log = time.time()
         lr = args.lr
         for it, batch in enumerate(train_loader):
             if it >= steps_per_epoch:
@@ -272,9 +276,12 @@ def main():
                 save_checkpoint(latest_path, model, optimizer, epoch - 1, global_step, best_val)
 
             if it % args.log_every == 0:
+                now = time.time()
+                s_step = (now - t_log) / (args.log_every if it else 1)
+                t_log = now
                 print(f"e{epoch} it{it}/{steps_per_epoch} "
                       f"ce {m['ce']:.4f} top1 {m['top1_acc']:.3f} "
-                      f"lr {lr:.2e} gnorm {float(gnorm):.2f}")
+                      f"lr {lr:.2e} gnorm {float(gnorm):.2f} {s_step:.3f} s/step")
 
         t_train = time.time() - t0
         peak_gb = torch.cuda.max_memory_allocated() / 1e9 if torch.cuda.is_available() else 0.0

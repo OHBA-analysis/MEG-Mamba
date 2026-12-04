@@ -90,6 +90,7 @@ def create_dataloaders(
     holdout_sessions,
     batch_size=512,
     seq_len=1000,
+    num_workers=0,
 ):
     """Build train + held-out-session DataLoaders from a manifest.
 
@@ -130,12 +131,17 @@ def create_dataloaders(
         f"(seq_len={seq_len}, batch={batch_size} rows)"
     )
 
+    # Worker processes assemble batches in parallel (the preloaded token store is
+    # shared copy-on-write after fork). The shuffle order comes from the main
+    # process's sampler, so it doesn't depend on num_workers.
+    workers = dict(num_workers=num_workers, persistent_workers=num_workers > 0)
     train_loader = DataLoader(
         train_ds,
         batch_size=batch_size,
         shuffle=True,
         drop_last=True,
+        **workers,
     )
-    val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False)
+    val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, **workers)
 
     return train_loader, val_loader
