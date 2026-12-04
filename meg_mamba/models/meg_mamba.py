@@ -184,8 +184,11 @@ class MEGMamba(nn.Module):
         self.session_features = table.to(dev, dtype=torch.float32)
 
     @classmethod
-    def from_pretrained(cls, model_dir, allow_new=(), device=None, **overrides):
-        """Build from <model_dir>/model_config.json and load <model_dir>/weights.pt.
+    def from_pretrained(cls, model_dir, allow_new=(), device=None, checkpoint="weights.pt", **overrides):
+        """Build from <model_dir>/model_config.json and load <model_dir>/<checkpoint>.
+
+        ``checkpoint`` is ``weights.pt`` for a released model; for a training run
+        directory (runs/<model>/<run>/) pass e.g. ``snapshot_e3.pt``.
 
         Parameters introduced by a subclass (e.g. a conditioning adapter) are allowed
         only if their qualified name contains one of ``allow_new``; any other missing
@@ -197,7 +200,7 @@ class MEGMamba(nn.Module):
         cfg.pop("model", None)  # registry name, not an __init__ arg
         model = cls(**{**cfg, **overrides})
         state = torch.load(
-            os.path.join(model_dir, "weights.pt"), map_location="cpu", weights_only=True
+            os.path.join(model_dir, checkpoint), map_location="cpu", weights_only=True
         )
         sd = state["model"] if isinstance(state, dict) and "model" in state else state
         missing, unexpected = model.load_state_dict(sd, strict=False)
