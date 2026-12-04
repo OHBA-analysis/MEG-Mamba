@@ -7,9 +7,13 @@ activate_env
 export PYTHONPATH="$MEG_MAMBA_REPO${PYTHONPATH:+:$PYTHONPATH}"
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export PYTHONUNBUFFERED=1
-# nvcc (TileLang kernel JIT) writes temp files to $TMPDIR; fall back to /tmp if it
-# isn't usable (on some Isambard nodes $TMPDIR=/local/user/<uid> can't be written)
-if ! mkdir -p "${TMPDIR:-/tmp}" 2>/dev/null || [ ! -w "${TMPDIR:-/tmp}" ]; then export TMPDIR=/tmp; fi
+# nvcc (TileLang kernel JIT) writes temp files to $TMPDIR. The inherited
+# /local/user/<uid> became unwritable mid-job in training jobs, so each job gets a
+# private directory under /tmp instead (removed at exit).
+echo "inherited TMPDIR=${TMPDIR:-unset}: $(df -h --output=size,used,avail "${TMPDIR:-/tmp}" 2>&1 | tail -1)"
+TMPDIR=$(mktemp -d "/tmp/meg-mamba-${SLURM_JOB_ID:-$$}-XXXX")
+export TMPDIR
+trap 'rm -rf "$TMPDIR"' EXIT
 cd "$MEG_MAMBA_REPO"
 
 echo "Host: $(hostname) | job ${SLURM_JOB_ID:-} | env: ${CONDA_DEFAULT_ENV:-} | $(date)"
