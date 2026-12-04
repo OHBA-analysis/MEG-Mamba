@@ -146,6 +146,10 @@ def main():
     p.add_argument("--top-k", type=int, default=0)
     p.add_argument("--top-p", type=float, default=1.0)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--chunks", default=None,
+                   help="comma list of session-batch indices to run (default: all). Each "
+                        "batch keeps its index-based seed, so jobs that each run some "
+                        "chunks give the same files as one job running all of them.")
     args = p.parse_args()
 
     # The MIMO kernel prefills the whole context in one chunked pass, so the
@@ -172,7 +176,9 @@ def main():
     tag = Path(args.checkpoint).stem
     out = Path(args.output_dir) if args.output_dir else generated_dir(args.model, args.run, tag)
     out.mkdir(parents=True, exist_ok=True)
-    (out / "generate_config.json").write_text(json.dumps(
+    chunks = None if args.chunks is None else {int(c) for c in args.chunks.split(",")}
+    cfg_name = "generate_config.json" if chunks is None else f"generate_config.chunks-{args.chunks.replace(',', '+')}.json"
+    (out / cfg_name).write_text(json.dumps(
         {**vars(args), "run_dir": str(rdir), "inputs_dir": str(in_dir), "git": git_info()}, indent=2))
     total_len = args.n_context + args.n_generate
     eval_set = set(holdout_sessions)
@@ -183,6 +189,8 @@ def main():
 
     n_done = 0
     for chunk_idx, i in enumerate(range(0, len(entries), args.session_batch)):
+        if chunks is not None and chunk_idx not in chunks:
+            continue
         chunk = entries[i:i + args.session_batch]
         contexts, reals, sess, sids = [], [], [], []
         for idx, e in chunk:
