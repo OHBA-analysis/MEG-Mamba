@@ -6,12 +6,27 @@ are the input shifted by one), the integer ``channel_id``, and the integer
 ``session_id`` (the session index, for the model's session embedding).
 """
 
+import json
 from pathlib import Path
 
 import h5py
 import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset
+
+from .paths import tokens_path
+
+
+def load_inputs(inputs_dir):
+    """Load a directory built by ``prepare.py``.
+
+    Returns ``(manifest, holdout_sessions, features_path)``: the manifest dict,
+    the list of held-out session indices, and the path of the session-feature table.
+    """
+    d = Path(inputs_dir)
+    manifest = torch.load(d / "manifest.pt", weights_only=False)
+    holdout = json.loads((d / "holdout_sessions.json").read_text())["sessions"]
+    return manifest, holdout, d / "session_features.npz"
 
 
 class TokenizedMEGDataset(Dataset):
@@ -62,7 +77,7 @@ def _preload_token_store(entries):
     """
     store = []
     for e in entries:
-        with h5py.File(e["path"], "r") as h:
+        with h5py.File(tokens_path(e), "r") as h:
             arr = h["tokens"][:]  # (T, n_parcels) uint8
         store.append(torch.from_numpy(arr.astype(np.int16)))
     n_gb = sum(t.numel() for t in store) * 2 / 1e9

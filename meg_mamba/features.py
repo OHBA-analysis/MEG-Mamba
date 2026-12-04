@@ -1,4 +1,4 @@
-"""Precompute per-parcel conditioning features (token unigram + bigram).
+"""Per-(session, parcel) token features for the session embedding.
 
 For each session s and parcel c, from the whole session, compute:
   - unigram: normalised token-frequency histogram          (vocab,)
@@ -6,25 +6,25 @@ For each session s and parcel c, from the whole session, compute:
 
 Each is ``sqrt``-transformed (variance-stabilising for the skewed compositional
 counts), then a **frozen feature-wise standardisation** is applied — mean/std fit
-on the TRAIN sessions only (the held-out/eval sessions do not contribute to the
-stats, so there's no leakage), applied identically to everyone. The high-dim
-bigram block is then PCA-reduced (PCA also fit on train) to keep it compact.
+on the TRAIN sessions only (the held-out sessions do not contribute to the stats,
+so there's no leakage), applied identically to everyone. The high-dim bigram block
+is then PCA-reduced (PCA also fit on train) to keep it compact.
 
-Output (``data/session_features.npz``):
-  feat : (n_sessions, n_parcels, vocab + bigram_pca) float32   [unigram_std | bigram_pca]
-  + the transform params (sqrt → standardise → PCA) so genuinely new sessions can
-    be processed identically later.
+``compute_session_features`` writes (called by ``prepare.py``):
 
-Run in the mamba3 env (numpy/sklearn; no GPU needed):
-    python compute_session_features.py --manifest data/manifest.pt
+  session_features.npz           feat (n_sessions, n_parcels, vocab + bigram_pca) float32
+                                 [unigram_std | bigram_pca], plus the transform params
+  session_feature_transform.npz  the transform params only (sqrt → standardise → PCA),
+                                 so new sessions can be featurised identically
+                                 (``featurize_session``)
 """
 
-import argparse
-import json
 from pathlib import Path
 
 import h5py
 import numpy as np
+
+from .paths import tokens_path
 
 
 def per_parcel_counts(tokens, vocab):
@@ -45,7 +45,7 @@ def per_parcel_counts(tokens, vocab):
 def featurize_session(tokens, transform):
     """Apply the frozen sqrt→standardize→PCA transform to one session's tokens.
 
-    For zero-shot use of the released model on a new recording: turns a session's
+    For zero-shot use of a released model on a new recording: turns a session's
     tokens into the per-parcel feature vectors the session-embedding MLP expects,
     using the released ``session_feature_transform.npz`` params.
 
@@ -62,31 +62,28 @@ def featurize_session(tokens, transform):
     return np.concatenate([u, b_pca], axis=-1).astype(np.float32)
 
 
-def main():
-    p = argparse.ArgumentParser()
-    p.add_argument("--manifest", default="data/manifest.pt")
-    p.add_argument("--output", default="data/session_features.npz")
-    p.add_argument("--vocab", type=int, default=None, help="token vocab size (default: manifest vocab_size).")
-    p.add_argument("--bigram-pca", type=int, default=200)
-    args = p.parse_args()
+def compute_session_features(manifest, holdout_sessions, output_dir, bigram_pca=200):
+    """Build the feature table for every session in ``manifest`` and fit the transform.
 
-    import torch
-    manifest = torch.load(args.manifest, weights_only=False)
+    The standardisation and PCA are fit on the non-held-out sessions only.
+    """
+    from sklearn.decomposition import PCA
+
     entries = manifest["entries"]
     n_parcels = manifest["n_parcels"]
-    vocab = args.vocab or int(manifest.get("vocab_size", 128))
-    idx_of = lambda e: int(e["index"])  # noqa: E731
-    n_sessions = max(idx_of(e) for e in entries) + 1
+    vocab = int(manifest["vocab_size"])
+    n_sessions = max(int(e["index"]) for e in entries) + 1
 
     U = np.zeros((n_sessions, n_parcels, vocab), np.float32)
     B = np.zeros((n_sessions, n_parcels, vocab * vocab), np.float32)
     present = []
     for i, e in enumerate(entries):
-        s = idx_of(e)
-        with h5py.File(e["path"], "r") as h:
+        s = int(e["index"])
+        with h5py.File(tokens_path(e), "r") as h:
             seg = np.asarray(h["tokens"][:], dtype=np.int64)    # whole session
-        uni, bi = per_parcel_counts(seg, vocab)
-        U[s], B[s] = uni, bi
+        if seg.max() >= vocab:
+            raise ValueError(f"{e['session']}: token id {seg.max()} >= vocab_size {vocab}")
+        U[s], B[s] = per_parcel_counts(seg, vocab)
         present.append(s)
         if (i + 1) % 50 == 0 or i + 1 == len(entries):
             print(f"  features {i+1}/{len(entries)}", flush=True)
@@ -95,8 +92,8 @@ def main():
     U = np.sqrt(U)
     B = np.sqrt(B)
 
-    # Frozen transforms fit on train sessions only, over (s,c) samples.
-    holdout = set(json.loads(Path("data/holdout_sessions.json").read_text())["sessions"])
+    # Frozen transforms fit on train sessions only, over (s, c) samples.
+    holdout = set(int(s) for s in holdout_sessions)
     train_s = np.array([s for s in present if s not in holdout])
     print(f"Fitting transforms on {len(train_s)} train sessions "
           f"({len(holdout & set(present))} held out of stats).")
@@ -111,8 +108,7 @@ def main():
     b_mu = Btr.mean(0)
     b_sd = Btr.std(0) + 1e-6
     Btr_std = (Btr - b_mu) / b_sd
-    from sklearn.decomposition import PCA
-    k = min(args.bigram_pca, Btr_std.shape[1], Btr_std.shape[0])
+    k = min(bigram_pca, Btr_std.shape[1], Btr_std.shape[0])
     pca = PCA(n_components=k, svd_solver="randomized", random_state=0).fit(Btr_std)
     del Btr, Btr_std
     B_pca = pca.transform((B.reshape(-1, vocab * vocab) - b_mu) / b_sd)
@@ -121,26 +117,14 @@ def main():
           f"{pca.explained_variance_ratio_.sum()*100:.1f}% of (standardised) variance")
 
     feat = np.concatenate([U_std.astype(np.float32), B_pca], axis=-1)  # (S, P, vocab+k)
-    Path(args.output).parent.mkdir(parents=True, exist_ok=True)
-    np.savez(
-        args.output,
-        feat=feat, vocab=vocab, n_parcels=n_parcels, bigram_pca=k,
-        u_mu=u_mu, u_sd=u_sd, b_mu=b_mu, b_sd=b_sd,
-        pca_components=pca.components_, pca_mean=pca.mean_,
-        train_sessions=train_s, present=np.array(present),
-    )
-    print(f"feat {feat.shape} (unigram {vocab} + bigram_pca {k}) -> {args.output}")
-
-    # Save the transform-only file
-    transform_path = str(Path(args.output).with_name("session_feature_transform.npz"))
-    np.savez(
-        transform_path,
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    transform = dict(
         vocab=vocab, n_parcels=n_parcels, bigram_pca=k,
         u_mu=u_mu, u_sd=u_sd, b_mu=b_mu, b_sd=b_sd,
         pca_components=pca.components_, pca_mean=pca.mean_,
     )
-    print(f"transform params -> {transform_path}")
-
-
-if __name__ == "__main__":
-    main()
+    np.savez(out / "session_features.npz", feat=feat, train_sessions=train_s,
+             present=np.array(present), **transform)
+    np.savez(out / "session_feature_transform.npz", **transform)
+    print(f"feat {feat.shape} (unigram {vocab} + bigram_pca {k}) -> {out}")

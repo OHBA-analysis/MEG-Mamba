@@ -1,17 +1,16 @@
-"""Train MEG-Mamba.
+"""Train a model.
 
 Single-GPU training loop with bf16 AMP, linear-warmup → constant LR, best/latest
 checkpointing, periodic snapshots, and resume.
 
-Example:
+Writes to ``$MEG_MAMBA_PROJECT/runs/<model>/<run>/``: ``model_config.json``,
+``training_config.json`` (every argument, the inputs used and the repo
+branch/commit), ``launches.jsonl`` (commit of every launch/resume), ``metrics.json`` (one row per epoch), ``latest.pt``,
+``best_model.pt`` and ``snapshot_e<N>.pt``. Rerun the same command to resume.
 
-    python train.py \
-        --manifest data/manifest.pt \
-        --d-model 256 --n-layers 4 --mimo-rank 4 \
-        --seq-len 1000 --loss-start 50 \
-        --batch-size 512 --lr 1e-4 --warmup-epochs 1 --epochs 15 \
-        --snapshot-every 1 \
-        --output-dir model
+Example (the released MEG-Mamba recipe is the default):
+
+    python -m meg_mamba.train --model meg-mamba --inputs v1-camcan-rest --run v1-rest
 """
 
 import argparse
@@ -25,8 +24,10 @@ import torch
 
 torch.multiprocessing.set_sharing_strategy("file_system")
 
-from dataset import create_dataloaders
-from model import MEGMamba
+from . import models
+from .data import create_dataloaders, load_inputs
+from .paths import inputs_dir, run_dir
+from .utils import git_info
 
 
 def get_lr(step, warmup_steps, max_lr):
@@ -54,13 +55,15 @@ def save_checkpoint(path, model, optimizer, epoch, global_step, best_val):
 
 
 @torch.no_grad()
-def evaluate(model, val_loader, device, amp_dtype):
+def evaluate(model, val_loader, device, amp_dtype, max_batches=0):
     model.eval()
     # Weight each batch's mean by its row count so the final partial batch
     # (val_loader has no drop_last) doesn't get over-weighted. Every sequence is
     # the same length, so row-weighting recovers the exact token-level mean.
     tot_ce, tot_top1, tot_ent, tot_conf, n = 0.0, 0.0, 0.0, 0.0, 0
-    for batch in val_loader:
+    for i, batch in enumerate(val_loader):
+        if max_batches and i >= max_batches:
+            break
         x = batch["input_seq"].to(device, non_blocking=True)
         y = batch["target_seq"].to(device, non_blocking=True)
         cid = batch["channel_id"].to(device, non_blocking=True)
@@ -83,65 +86,58 @@ def evaluate(model, val_loader, device, amp_dtype):
     }
 
 
-def main():
-    p = argparse.ArgumentParser()
+def parse_args():
+    # The model's own arguments depend on --model, so parse that first.
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--model", default="meg-mamba", choices=sorted(models.MODELS))
+    model_name = pre.parse_known_args()[0].model
+    spec = models.get(model_name)
 
-    # Data
-    p.add_argument("--manifest", type=str, default="data/manifest.pt")
-    p.add_argument("--n-parcels", type=int, default=100)
-    p.add_argument("--vocab-size", type=int, default=128)
+    p = argparse.ArgumentParser(description="Train a model.", parents=[pre])
+    p.add_argument("--inputs", required=True,
+                   help="inputs directory name under $MEG_MAMBA_PROJECT/inputs (or a path), built by prepare.py")
+    p.add_argument("--run", required=True,
+                   help="run name; outputs go to $MEG_MAMBA_PROJECT/runs/<model>/<run> (or a path)")
     p.add_argument("--seq-len", type=int, default=1000)  # 4 s @ 250 Hz
 
-    # Precomputed session feature conditioning and held-out session set
-    p.add_argument("--session-features", default="data/session_features.npz",
-                   help="per-(session,parcel) feature table (token unigram+bigram) "
-                        "built by compute_session_features.py — the input to "
-                        "the embedding MLP.")
-    p.add_argument("--holdout-sessions", default="test",
-                   help="'test' (data/holdout_sessions.json) or a comma-separated "
-                        "list of session indices. Fully held out of training; they "
-                        "ARE the validation set (scored on their whole recording "
-                        "each epoch).")
-
-    # Model
-    p.add_argument("--d-model", type=int, default=256)
-    p.add_argument("--n-layers", type=int, default=4)
-    p.add_argument("--d-state", type=int, default=64)
-    p.add_argument("--headdim", type=int, default=64)
-    p.add_argument("--expand", type=int, default=2)
-    p.add_argument("--mimo-rank", type=int, default=4)  # kernel requires >=4
-    p.add_argument("--loss-start", type=int, default=50)
-    p.add_argument("--sess-emb-hidden-dim", type=int, default=128, help="hidden width of the session-embedding MLP (features -> session emb).")
+    spec.add_args(p)
 
     # Optimizer
-    p.add_argument("--batch-size", type=int, default=512, help="channel-sequences per step (= per-step kernel batch rows)")
+    p.add_argument("--batch-size", type=int, default=512, help="sequences per step (= per-step kernel batch rows)")
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--weight-decay", type=float, default=0.01)
     p.add_argument("--warmup-epochs", type=int, default=1)
     p.add_argument("--warmup-steps", type=int, default=None,
-                   help="Override warmup length in steps (else "
-                        "warmup_epochs * steps_per_epoch). Useful for short "
-                        "chained jobs so the first one reaches peak LR sooner.")
+                   help="Override warmup length in steps (else warmup_epochs * steps_per_epoch).")
     p.add_argument("--epochs", type=int, default=15)
     p.add_argument("--grad-clip", type=float, default=1.0)
     p.add_argument("--no-amp", action="store_true", help="Disable bf16 autocast (train in fp32).")
 
     # IO
-    p.add_argument("--output-dir", type=str, required=True)
     p.add_argument("--snapshot-every", type=int, default=1)
     p.add_argument("--checkpoint-every", type=int, default=500,
                    help="Steps between mid-epoch rolling saves to latest.pt "
                         "(crash safety; 0 disables). Overwrites one file, so it "
-                        "costs no extra disk. On --resume the in-progress epoch "
+                        "costs no extra disk. On resume the in-progress epoch "
                         "re-runs from its start with the saved (warmed) weights.")
-    p.add_argument("--resume", action="store_true")
+    p.add_argument("--no-resume", action="store_true",
+                   help="start from scratch even if <run>/latest.pt exists")
     p.add_argument("--log-every", type=int, default=50)
+    p.add_argument("--max-steps-per-epoch", type=int, default=0,
+                   help="stop each epoch after this many steps (0 = full epoch); for smoke tests/benchmarks")
+    p.add_argument("--max-val-batches", type=int, default=0,
+                   help="evaluate on at most this many held-out batches (0 = all)")
     p.add_argument("--seed", type=int, default=42,
                    help="RNG seed (Python/NumPy/torch+CUDA) for reproducible data "
                         "order + weight init. NB: the Mamba-3 GPU kernels are not "
                         "bitwise-deterministic, so runs are closely but not "
                         "bit-identically reproducible.")
-    args = p.parse_args()
+    p.set_defaults(**spec.TRAIN_DEFAULTS)
+    return p.parse_args(), spec
+
+
+def main():
+    args, spec = parse_args()
 
     # Reproducibility: seed Python / NumPy / torch (+ CUDA) before any RNG use
     # (weight init, DataLoader shuffle). Bit-identical reproduction isn't possible
@@ -153,7 +149,7 @@ def main():
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     amp_dtype = None if args.no_amp else torch.bfloat16
-    out = Path(args.output_dir)
+    out = run_dir(args.model, args.run)
     out.mkdir(parents=True, exist_ok=True)
 
     # Mamba-3 MIMO kernel requires seq_len divisible by chunk_size (8).
@@ -165,23 +161,17 @@ def main():
 
     # Data: train on the non-held-out sessions (full time); the held-out
     # sessions are the validation set (zero-shot, via feature conditioning).
-    manifest = torch.load(args.manifest, weights_only=False)
-
-    # take data dims from the manifest so the model always matches the tokens
-    args.n_parcels = manifest["n_parcels"]
-    args.vocab_size = int(manifest.get("vocab_size", args.vocab_size))
-
-    # Held-out session set: 'test' → data/holdout_sessions.json, else a list.
-    if args.holdout_sessions == "test":
-        holdout_sessions = json.loads(Path("data/holdout_sessions.json").read_text())["sessions"]
-    else:
-        holdout_sessions = [int(x) for x in args.holdout_sessions.split(",")]
+    # Inputs: manifest, frozen held-out sessions, session-feature table.
+    # Data dims come from the manifest so the model always matches the tokens.
+    in_dir = inputs_dir(args.inputs)
+    manifest, holdout_sessions, features_path = load_inputs(in_dir)
+    n_parcels = manifest["n_parcels"]
+    vocab_size = int(manifest["vocab_size"])
 
     # Embedding-MLP feature table (per session, parcel) — zero-shot to held-out sessions.
-    cf = np.load(args.session_features)
-    cond_table = torch.tensor(cf["feat"], dtype=torch.float32)   # (n_sess, n_parcels, F)
+    cond_table = torch.tensor(np.load(features_path)["feat"], dtype=torch.float32)  # (n_sess, n_parcels, F)
     sess_emb_feat_dim = int(cond_table.shape[-1])
-    print(f"Features: {args.session_features} -> table {tuple(cond_table.shape)}")
+    print(f"Inputs: {in_dir} | features table {tuple(cond_table.shape)}")
 
     train_loader, val_loader = create_dataloaders(
         manifest, holdout_sessions,
@@ -190,30 +180,19 @@ def main():
     )
 
     # Model
-    model_kwargs = dict(
-        n_parcels=args.n_parcels,
-        vocab_size=args.vocab_size,
-        d_model=args.d_model,
-        n_layers=args.n_layers,
-        d_state=args.d_state,
-        expand=args.expand,
-        headdim=args.headdim,
-        mimo_rank=args.mimo_rank,
-        is_outproj_norm=True,
-        loss_start=args.loss_start,
-        sess_emb_feat_dim=sess_emb_feat_dim,
-        sess_emb_hidden_dim=args.sess_emb_hidden_dim,
-    )
-    model = MEGMamba(**model_kwargs).to(device)
+    model_kwargs = spec.model_kwargs(args, n_parcels, vocab_size, sess_emb_feat_dim)
+    model = spec.MODEL_CLASS(**model_kwargs).to(device)
     model.set_session_features(cond_table)
 
     n_params = sum(p.numel() for p in model.parameters())
-    print(f"MEGMamba: {n_params/1e6:.2f}M params, {len(holdout_sessions)} sessions "
+    print(f"{args.model}: {n_params/1e6:.2f}M params, {len(holdout_sessions)} sessions "
           f"held out (validation), sess_emb_feat_dim={sess_emb_feat_dim}")
 
-    model_config = dict(model_kwargs)
-    (out / "model_config.json").write_text(json.dumps(model_config, indent=2))
-    (out / "training_config.json").write_text(json.dumps(vars(args), indent=2))
+    (out / "model_config.json").write_text(json.dumps({"model": args.model, **model_kwargs}, indent=2))
+    record = {**vars(args), "inputs_dir": str(in_dir), "n_parameters": n_params, "git": git_info()}
+    (out / "training_config.json").write_text(json.dumps(record, indent=2))
+    with open(out / "launches.jsonl", "a") as f:  # one line per launch/resume
+        f.write(json.dumps({"epochs": args.epochs, **record["git"]}) + "\n")
 
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=args.lr, weight_decay=args.weight_decay,
@@ -221,13 +200,15 @@ def main():
     )
 
     steps_per_epoch = len(train_loader)
+    if args.max_steps_per_epoch:
+        steps_per_epoch = min(steps_per_epoch, args.max_steps_per_epoch)
     warmup_steps = args.warmup_steps if args.warmup_steps is not None else args.warmup_epochs * steps_per_epoch
 
     # Resume
     start_epoch, global_step, best_val = 0, 0, float("inf")
     metrics_log = []
     latest_path = out / "latest.pt"
-    if args.resume and latest_path.exists():
+    if not args.no_resume and latest_path.exists():
         ckpt = torch.load(latest_path, map_location=device, weights_only=False)
         model.load_state_dict(ckpt["model"])
         optimizer.load_state_dict(ckpt["optimizer"])
@@ -251,9 +232,13 @@ def main():
     model.train()
     for epoch in range(start_epoch + 1, args.epochs + 1):   # epochs are 1-indexed (1..N)
         t0 = time.time()
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
         run_ce, run_top1, gnorm_sum, gnorm_max = 0.0, 0.0, 0.0, 0.0
         lr = args.lr
         for it, batch in enumerate(train_loader):
+            if it >= steps_per_epoch:
+                break
             lr = get_lr(global_step, warmup_steps, args.lr)
             for g in optimizer.param_groups:
                 g["lr"] = lr
@@ -291,8 +276,10 @@ def main():
                       f"ce {m['ce']:.4f} top1 {m['top1_acc']:.3f} "
                       f"lr {lr:.2e} gnorm {float(gnorm):.2f}")
 
+        t_train = time.time() - t0
+        peak_gb = torch.cuda.max_memory_allocated() / 1e9 if torch.cuda.is_available() else 0.0
         # Validation = the held-out SESSIONS (unseen session × unseen time).
-        val = evaluate(model, val_loader, device, amp_dtype)
+        val = evaluate(model, val_loader, device, amp_dtype, args.max_val_batches)
         train_ce = run_ce / max(1, steps_per_epoch)
         train_top1 = run_top1 / max(1, steps_per_epoch)
         gnorm_mean = gnorm_sum / max(1, steps_per_epoch)
@@ -300,7 +287,7 @@ def main():
         print(f"== epoch {epoch}: train_ce {train_ce:.4f} train_top1 {train_top1:.3f} "
               f"heldout_ce {val['val_ce']:.4f} heldout_top1 {val['val_top1']:.3f} "
               f"heldout_ent {val['val_entropy']:.3f} gnorm~{gnorm_mean:.2f} "
-              f"({dt:.0f}s) ==")
+              f"({dt:.0f}s, {t_train / max(1, steps_per_epoch):.3f} s/step, peak {peak_gb:.1f} GB) ==")
         metrics_log.append({
             "epoch": epoch,
             # train (mean over the epoch)
@@ -317,6 +304,8 @@ def main():
             "heldout_entropy": val["val_entropy"],
             "heldout_top1_prob": val["val_top1_prob"],
             "time_s": dt,
+            "s_per_step": t_train / max(1, steps_per_epoch),
+            "peak_gpu_gb": peak_gb,
         })
         (out / "metrics.json").write_text(json.dumps(metrics_log, indent=2))
 

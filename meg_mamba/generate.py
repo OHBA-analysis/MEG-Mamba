@@ -1,17 +1,18 @@
-"""Generate token rollouts for the held-out eval sessions.
+"""Generate token rollouts for the held-out sessions.
 
-The held-out sessions (``data/holdout_sessions.json``) never appear in training.
-For each we take a random ``n_context + n_generate`` window of its recording,
-condition on the first ``n_context`` real tokens of that window plus the session's
-channel + session ids (which index the feature table), then autoregressively generate
-``n_generate`` more tokens per channel. Saves one ``*_gen.npz`` per session.
+The held-out sessions (``holdout_sessions.json`` in the run's inputs) never appear
+in training. For each we take a random ``n_context + n_generate`` window of its
+recording, condition on the first ``n_context`` real tokens of that window plus the
+session's channel + session ids (which index the feature table), then
+autoregressively generate ``n_generate`` more tokens per channel. Saves one
+``*_gen.npz`` per session (``generated`` and ``real`` tokens, ``(T, n_parcels)``).
 
-Run in the `mamba3` env:
+Output: ``$MEG_MAMBA_PROJECT/generated/<model>/<run>/<checkpoint>/`` unless
+``--output-dir`` is given.
 
-    python generate.py --checkpoint model/weights.pt \
-        --session-features data/session_features.npz \
-        --output-dir ~/projects/meg-mamba/analysis/generated \
-        --n-context 1000 --n-generate 7500 --session-batch 4
+Example:
+
+    python -m meg_mamba.generate --model meg-mamba --run v1-rest --checkpoint snapshot_e3.pt
 """
 
 import argparse
@@ -22,7 +23,10 @@ import h5py
 import numpy as np
 import torch
 
-from model import MEGMamba
+from .data import load_inputs
+from .models import MODELS, load_model
+from .paths import generated_dir, inputs_dir, run_dir, tokens_path
+from .utils import git_info
 
 
 def _safe_name(sid):
@@ -124,32 +128,24 @@ def generate(
     return torch.cat([context, generated], dim=1)  # (M, total_len)
 
 
-def load_model(checkpoint, device, session_features="data/session_features.npz"):
-    config = json.loads((Path(checkpoint).parent / "model_config.json").read_text())
-    model = MEGMamba(**config)
-    state = torch.load(checkpoint, map_location="cpu", weights_only=True)
-    model.load_state_dict(state["model"] if "model" in state else state)
-    model = model.to(device).eval()
-    table = torch.tensor(np.load(session_features)["feat"], dtype=torch.float32)
-    model.set_session_features(table)
-    return model
-
-
 def main():
-    p = argparse.ArgumentParser()
-    p.add_argument("--checkpoint", required=True)
-    p.add_argument("--manifest", default="data/manifest.pt")
-    p.add_argument("--output-dir", required=True)
+    p = argparse.ArgumentParser(description="Generate rollouts for the held-out sessions.")
+    p.add_argument("--model", default="meg-mamba", choices=sorted(MODELS))
+    p.add_argument("--run", required=True,
+                   help="run name under $MEG_MAMBA_PROJECT/runs/<model> (or a path)")
+    p.add_argument("--checkpoint", default="best_model.pt",
+                   help="checkpoint file in the run directory, e.g. snapshot_e3.pt")
+    p.add_argument("--inputs", default=None,
+                   help="inputs to take held-out sessions + features from (default: the run's)")
+    p.add_argument("--output-dir", default=None)
     p.add_argument("--n-context", type=int, default=1000)   # 4 s @ 250 Hz
-    p.add_argument("--n-generate", type=int, default=7500)  # ~30 s self-conditioned
+    p.add_argument("--n-generate", type=int, default=7500)  # 30 s self-conditioned
     p.add_argument("--session-batch", type=int, default=4,
                    help="held-out sessions per chunk; kernel batch = session_batch x n_parcels.")
     p.add_argument("--temperature", type=float, default=1.0)
     p.add_argument("--top-k", type=int, default=0)
     p.add_argument("--top-p", type=float, default=1.0)
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--session-features", default="data/session_features.npz",
-                   help="embedding-MLP feature table (built by compute_session_features.py).")
     args = p.parse_args()
 
     # The MIMO kernel prefills the whole context in one chunked pass, so the
@@ -162,15 +158,22 @@ def main():
             f"Mamba-3 MIMO kernel (chunk_size=8)."
         )
 
+    rdir = run_dir(args.model, args.run)
+    if args.inputs is None:
+        in_dir = Path(json.loads((rdir / "training_config.json").read_text())["inputs_dir"])
+    else:
+        in_dir = inputs_dir(args.inputs)
+    manifest, holdout_sessions, features_path = load_inputs(in_dir)
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = load_model(args.checkpoint, device, session_features=args.session_features)
+    model = load_model(rdir / args.checkpoint, device, session_features=features_path)
     C = model.n_parcels
 
-    manifest = torch.load(args.manifest, weights_only=False)
-    out = Path(args.output_dir)
+    tag = Path(args.checkpoint).stem
+    out = Path(args.output_dir) if args.output_dir else generated_dir(args.model, args.run, tag)
     out.mkdir(parents=True, exist_ok=True)
-
-    holdout_sessions = json.loads(Path("data/holdout_sessions.json").read_text())["sessions"]
+    (out / "generate_config.json").write_text(json.dumps(
+        {**vars(args), "run_dir": str(rdir), "inputs_dir": str(in_dir), "git": git_info()}, indent=2))
     total_len = args.n_context + args.n_generate
     eval_set = set(holdout_sessions)
     entries = [(int(e["index"]), e) for e in manifest["entries"] if int(e["index"]) in eval_set]
@@ -183,7 +186,7 @@ def main():
         chunk = entries[i:i + args.session_batch]
         contexts, reals, sess, sids = [], [], [], []
         for idx, e in chunk:
-            with h5py.File(e["path"], "r") as h:
+            with h5py.File(tokens_path(e), "r") as h:
                 T = h["tokens"].shape[0]
                 if T < total_len:
                     print(f"  skip {e['session']} ({T} tokens < {total_len})")
