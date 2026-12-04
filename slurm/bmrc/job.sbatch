@@ -7,6 +7,9 @@ activate_env
 export PYTHONPATH="$MEG_MAMBA_REPO${PYTHONPATH:+:$PYTHONPATH}"
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export PYTHONUNBUFFERED=1
+# nvcc (TileLang kernel JIT) writes temp files to $TMPDIR; fall back to /tmp if it
+# isn't usable (on some Isambard nodes $TMPDIR=/local/user/<uid> can't be written)
+if ! mkdir -p "${TMPDIR:-/tmp}" 2>/dev/null || [ ! -w "${TMPDIR:-/tmp}" ]; then export TMPDIR=/tmp; fi
 cd "$MEG_MAMBA_REPO"
 
 echo "Host: $(hostname) | job ${SLURM_JOB_ID:-} | env: ${CONDA_DEFAULT_ENV:-} | $(date)"

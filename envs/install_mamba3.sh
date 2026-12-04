@@ -31,8 +31,11 @@ conda install -y -c nvidia/label/cuda-12.8.0 cuda-nvcc cuda-cudart-dev
 # torch._dynamo is broken here (import Mamba3 fails with NP_SUPPORTED_MODULES).
 # tilelang pinned to 0.1.8: main may declare a newer tilelang whose bundled CUDA
 # headers churn (see the README "Kernel constraints"); 0.1.8 is the known-good kernel JIT.
+# CUTLASS DSL + quack pinned: mamba_ssm's single-step (generation) kernel is CuTe DSL.
+# With cutlass-dsl 4.9.0 + quack 0.6.5 (+ apache-tvm-ffi 0.1.9) generation fails with
+# "make_kwargs_wrapper() got an unexpected keyword argument"; 4.5.2 + 0.5.0 work.
 CONSTRAINTS=$(mktemp)
-printf 'torch==2.11.0\ntransformers==5.5.4\ntilelang==0.1.8\n' > "$CONSTRAINTS"
+printf 'torch==2.11.0\ntransformers==5.5.4\ntilelang==0.1.8\nnvidia-cutlass-dsl==4.5.2\nnvidia-cutlass-dsl-libs-base==4.5.2\nquack-kernels==0.5.0\n' > "$CONSTRAINTS"
 export PIP_CONSTRAINT="$CONSTRAINTS"
 export TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-8.0 8.9 9.0}"
 export MAX_JOBS="${MAX_JOBS:-16}"
