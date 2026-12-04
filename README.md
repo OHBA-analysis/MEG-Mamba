@@ -73,12 +73,12 @@ Commands read two root directories from the environment:
 
 | Variable | What |
 |---|---|
-| `MEG_MAMBA_DATASETS` | dataset releases: `<release>/manifest.csv`, `<release>/tokenizer/`, token `.h5` files |
+| `MEG_MAMBA_DATASETS` | dataset releases: `<release>/manifest.csv`, `<release>/<tokenization>/{model,tokenized}/` |
 | `MEG_MAMBA_PROJECT` | outputs: `inputs/<name>/`, `runs/<model>/<run>/`, `generated/<model>/<run>/<checkpoint>/` |
 
 ```bash
 # 1. Inputs for a selection of a release: manifest, frozen held-out sessions, session features
-python -m meg_mamba.prepare --release v1 --dataset camcan --task rest      # -> inputs/v1-camcan-rest
+python -m meg_mamba.prepare --release v1 --tokenization etkn_causal --dataset camcan --task rest --name v1-camcan-rest
 
 # 2. Train (defaults are the released recipe); rerun the same command to resume
 python -m meg_mamba.train --model meg-mamba --inputs v1-camcan-rest --run v1-rest

@@ -1,8 +1,12 @@
 """Per-(session, parcel) token features for the session embedding.
 
 For each session s and parcel c, from the whole session, compute:
-  - unigram: normalised token-frequency histogram          (vocab,)
-  - bigram : normalised token-transition matrix, flattened  (vocab*vocab,)
+  - unigram: normalised token-frequency histogram          (feature_bins,)
+  - bigram : normalised token-transition matrix, flattened  (feature_bins**2,)
+
+``feature_bins`` defaults to the vocab size. If smaller, token ids are first mapped to
+``feature_bins`` contiguous groups (``id * feature_bins // vocab``), which is meaningful
+for tokenizations whose ids are ordered by amplitude (mu-law).
 
 Each is ``sqrt``-transformed (variance-stabilising for the skewed compositional
 counts), then a **frozen feature-wise standardisation** is applied — mean/std fit
@@ -12,7 +16,7 @@ is then PCA-reduced (PCA also fit on train) to keep it compact.
 
 ``compute_session_features`` writes (called by ``prepare.py``):
 
-  session_features.npz           feat (n_sessions, n_parcels, vocab + bigram_pca) float32
+  session_features.npz           feat (n_sessions, n_parcels, feature_bins + bigram_pca) float32
                                  [unigram_std | bigram_pca], plus the transform params
   session_feature_transform.npz  the transform params only (sqrt → standardise → PCA),
                                  so new sessions can be featurised identically
@@ -25,6 +29,14 @@ import h5py
 import numpy as np
 
 from .paths import tokens_path
+
+
+def coarse_tokens(tokens, vocab, feature_bins):
+    """Map token ids 0..vocab-1 to feature_bins contiguous groups."""
+    tokens = np.asarray(tokens, np.int64)
+    if feature_bins == vocab:
+        return tokens
+    return tokens * feature_bins // vocab
 
 
 def per_parcel_counts(tokens, vocab):
@@ -51,31 +63,39 @@ def featurize_session(tokens, transform):
 
     tokens:    (T, n_parcels) int.
     transform: the loaded ``session_feature_transform.npz`` (or any mapping with
-               ``vocab, u_mu, u_sd, b_mu, b_sd, pca_components, pca_mean``).
-    Returns (n_parcels, vocab + bigram_pca) float32 — wrap in ``[None]`` and pass to
-    ``model.set_session_features`` to condition generation on this single session.
+               ``vocab, u_mu, u_sd, b_mu, b_sd, pca_components, pca_mean`` and
+               optionally ``feature_bins``, default ``vocab``).
+    Returns (n_parcels, feature_bins + bigram_pca) float32 — wrap in ``[None]`` and pass
+    to ``model.set_session_features`` to condition generation on this single session.
     """
-    uni, bi = per_parcel_counts(np.asarray(tokens, np.int64), int(transform["vocab"]))
-    u = (np.sqrt(uni) - transform["u_mu"]) / transform["u_sd"]            # (C, vocab)
-    b = (np.sqrt(bi) - transform["b_mu"]) / transform["b_sd"]             # (C, vocab^2)
+    vocab = int(transform["vocab"])
+    nb = int(transform["feature_bins"]) if "feature_bins" in transform else vocab
+    uni, bi = per_parcel_counts(coarse_tokens(tokens, vocab, nb), nb)
+    u = (np.sqrt(uni) - transform["u_mu"]) / transform["u_sd"]            # (C, nb)
+    b = (np.sqrt(bi) - transform["b_mu"]) / transform["b_sd"]             # (C, nb^2)
     b_pca = (b - transform["pca_mean"]) @ transform["pca_components"].T   # (C, bigram_pca)
     return np.concatenate([u, b_pca], axis=-1).astype(np.float32)
 
 
-def compute_session_features(manifest, holdout_sessions, output_dir, bigram_pca=200):
+def compute_session_features(manifest, holdout_sessions, output_dir, bigram_pca=200,
+                             feature_bins=None):
     """Build the feature table for every session in ``manifest`` and fit the transform.
 
     The standardisation and PCA are fit on the non-held-out sessions only.
+    ``feature_bins`` (default: the vocab size) is the number of token groups counted.
     """
     from sklearn.decomposition import PCA
 
     entries = manifest["entries"]
     n_parcels = manifest["n_parcels"]
     vocab = int(manifest["vocab_size"])
+    nb = int(feature_bins or vocab)
+    if not 0 < nb <= vocab:
+        raise ValueError(f"feature_bins={nb} must be in 1..vocab_size={vocab}")
     n_sessions = max(int(e["index"]) for e in entries) + 1
 
-    U = np.zeros((n_sessions, n_parcels, vocab), np.float32)
-    B = np.zeros((n_sessions, n_parcels, vocab * vocab), np.float32)
+    U = np.zeros((n_sessions, n_parcels, nb), np.float32)
+    B = np.zeros((n_sessions, n_parcels, nb * nb), np.float32)
     present = []
     for i, e in enumerate(entries):
         s = int(e["index"])
@@ -83,7 +103,7 @@ def compute_session_features(manifest, holdout_sessions, output_dir, bigram_pca=
             seg = np.asarray(h["tokens"][:], dtype=np.int64)    # whole session
         if seg.max() >= vocab:
             raise ValueError(f"{e['session']}: token id {seg.max()} >= vocab_size {vocab}")
-        U[s], B[s] = per_parcel_counts(seg, vocab)
+        U[s], B[s] = per_parcel_counts(coarse_tokens(seg, vocab, nb), nb)
         present.append(s)
         if (i + 1) % 50 == 0 or i + 1 == len(entries):
             print(f"  features {i+1}/{len(entries)}", flush=True)
@@ -99,32 +119,32 @@ def compute_session_features(manifest, holdout_sessions, output_dir, bigram_pca=
           f"({len(holdout & set(present))} held out of stats).")
 
     # unigram: per-bin standardise
-    u_mu = U[train_s].reshape(-1, vocab).mean(0)
-    u_sd = U[train_s].reshape(-1, vocab).std(0) + 1e-6
+    u_mu = U[train_s].reshape(-1, nb).mean(0)
+    u_sd = U[train_s].reshape(-1, nb).std(0) + 1e-6
     U_std = (U - u_mu) / u_sd
 
     # bigram: per-bin standardise, then PCA (both fit on train)
-    Btr = B[train_s].reshape(-1, vocab * vocab)
+    Btr = B[train_s].reshape(-1, nb * nb)
     b_mu = Btr.mean(0)
     b_sd = Btr.std(0) + 1e-6
     Btr_std = (Btr - b_mu) / b_sd
     k = min(bigram_pca, Btr_std.shape[1], Btr_std.shape[0])
     pca = PCA(n_components=k, svd_solver="randomized", random_state=0).fit(Btr_std)
     del Btr, Btr_std
-    B_pca = pca.transform((B.reshape(-1, vocab * vocab) - b_mu) / b_sd)
+    B_pca = pca.transform((B.reshape(-1, nb * nb) - b_mu) / b_sd)
     B_pca = B_pca.reshape(n_sessions, n_parcels, k).astype(np.float32)
     print(f"bigram PCA: {k} comps explain "
           f"{pca.explained_variance_ratio_.sum()*100:.1f}% of (standardised) variance")
 
-    feat = np.concatenate([U_std.astype(np.float32), B_pca], axis=-1)  # (S, P, vocab+k)
+    feat = np.concatenate([U_std.astype(np.float32), B_pca], axis=-1)  # (S, P, nb+k)
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
     transform = dict(
-        vocab=vocab, n_parcels=n_parcels, bigram_pca=k,
+        vocab=vocab, feature_bins=nb, n_parcels=n_parcels, bigram_pca=k,
         u_mu=u_mu, u_sd=u_sd, b_mu=b_mu, b_sd=b_sd,
         pca_components=pca.components_, pca_mean=pca.mean_,
     )
     np.savez(out / "session_features.npz", feat=feat, train_sessions=train_s,
              present=np.array(present), **transform)
     np.savez(out / "session_feature_transform.npz", **transform)
-    print(f"feat {feat.shape} (unigram {vocab} + bigram_pca {k}) -> {out}")
+    print(f"feat {feat.shape} (unigram {nb} + bigram_pca {k}) -> {out}")

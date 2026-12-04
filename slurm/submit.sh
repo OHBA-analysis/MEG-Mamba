@@ -7,14 +7,15 @@
 #
 # <cluster> is isambard or bmrc (settings in slurm/<cluster>/env.sh). Examples:
 #
-#   slurm/submit.sh isambard prepare v1-camcan-rest --release v1 --dataset camcan --task rest
+#   slurm/submit.sh isambard prepare v1-camcan-rest --release v1 --tokenization etkn_causal \
+#       --dataset camcan --task rest
 #   slurm/submit.sh isambard train meg-mamba v1-rest --inputs v1-camcan-rest
 #   slurm/submit.sh isambard generate meg-mamba v1-rest --checkpoint snapshot_e3.pt
 #
 # Extra sbatch options (override the defaults): SBATCH_OPTS="--time=00:30:00" slurm/submit.sh ...
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
 [ $# -ge 3 ] || usage
 cluster=$1 kind=$2; shift 2
 [ -f "$REPO/slurm/$cluster/env.sh" ] || usage

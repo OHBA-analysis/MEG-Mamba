@@ -1,8 +1,9 @@
 """Root directories, read from environment variables.
 
 ``MEG_MAMBA_DATASETS``
-    Dataset releases: ``<root>/<release>/manifest.csv``. The manifest's
-    ``tokens_file`` paths are relative to this root.
+    Dataset releases: ``<root>/<release>/manifest.csv`` and one directory per
+    tokenization, ``<root>/<release>/<tokenization>/{model,tokenized}/``.
+    ``tokens_file`` paths in an inputs manifest are relative to this root.
 ``MEG_MAMBA_PROJECT``
     Where this package writes. Laid out as::
 
