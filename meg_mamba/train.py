@@ -1,6 +1,6 @@
 """Train a model.
 
-Single-GPU training loop with bf16 AMP, linear-warmup → constant LR, best/latest
+Single-GPU training loop with bf16 AMP, linear warmup then a constant or cosine-decayed LR, best/latest
 checkpointing, periodic snapshots, and resume.
 
 Writes to ``$MEG_MAMBA_PROJECT/runs/<model>/<run>/``: ``model_config.json``,
@@ -15,6 +15,7 @@ Example (the released MEG-Mamba recipe is the default):
 
 import argparse
 import json
+import math
 import random
 import time
 from pathlib import Path
@@ -30,11 +31,19 @@ from .paths import inputs_dir, run_dir
 from .utils import git_info
 
 
-def get_lr(step, warmup_steps, max_lr):
-    """Linear warmup over ``warmup_steps`` then constant ``max_lr``."""
+def get_lr(step, warmup_steps, max_lr, schedule="constant", total_steps=None, min_lr=0.0):
+    """Learning rate at ``step``.
+
+    Linear warmup over ``warmup_steps`` to ``max_lr``, then either constant ``max_lr``
+    (``schedule="constant"``) or a cosine decay from ``max_lr`` to ``min_lr`` at
+    ``total_steps`` (``schedule="cosine"``; held at ``min_lr`` after that).
+    """
     if step < warmup_steps:
         return max_lr * (step + 1) / max(1, warmup_steps)
-    return max_lr
+    if schedule == "constant":
+        return max_lr
+    progress = min(1.0, (step - warmup_steps) / max(1, total_steps - warmup_steps))
+    return min_lr + 0.5 * (max_lr - min_lr) * (1 + math.cos(math.pi * progress))
 
 
 def save_checkpoint(path, model, optimizer, epoch, global_step, best_val):
@@ -109,6 +118,10 @@ def parse_args():
     p.add_argument("--warmup-epochs", type=int, default=1)
     p.add_argument("--warmup-steps", type=int, default=None,
                    help="Override warmup length in steps (else warmup_epochs * steps_per_epoch).")
+    p.add_argument("--schedule", default="constant", choices=["constant", "cosine"],
+                   help="LR after warmup: constant, or cosine decay to --min-lr at the end of "
+                        "--epochs (the decay length is set by --epochs, so keep it fixed on resume).")
+    p.add_argument("--min-lr", type=float, default=0.0, help="final LR of the cosine schedule")
     p.add_argument("--epochs", type=int, default=15)
     p.add_argument("--grad-clip", type=float, default=1.0)
     p.add_argument("--no-amp", action="store_true", help="Disable bf16 autocast (train in fp32).")
@@ -230,7 +243,9 @@ def main():
             metrics_log = metrics_log[:start_epoch]
         print(f"Resuming at epoch {start_epoch + 1} (global_step {global_step})")
 
-    print(f"{steps_per_epoch} steps/epoch, {warmup_steps} warmup steps, LR {args.lr} (warmup → constant)")
+    total_steps = args.epochs * steps_per_epoch
+    sched = "constant" if args.schedule == "constant" else f"cosine to {args.min_lr} at step {total_steps}"
+    print(f"{steps_per_epoch} steps/epoch, {warmup_steps} warmup steps, LR {args.lr} (warmup → {sched})")
 
     model.train()
     for epoch in range(start_epoch + 1, args.epochs + 1):   # epochs are 1-indexed (1..N)
@@ -243,7 +258,7 @@ def main():
         for it, batch in enumerate(train_loader):
             if it >= steps_per_epoch:
                 break
-            lr = get_lr(global_step, warmup_steps, args.lr)
+            lr = get_lr(global_step, warmup_steps, args.lr, args.schedule, total_steps, args.min_lr)
             for g in optimizer.param_groups:
                 g["lr"] = lr
 

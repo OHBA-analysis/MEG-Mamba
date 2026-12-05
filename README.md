@@ -119,7 +119,7 @@ meg_mamba/
   prepare.py               # build inputs: manifest, held-out sessions, session features
   features.py              # per-(session, parcel) token features; featurize_session()
   data.py                  # per-channel dataset + dataloaders
-  train.py                 # single-GPU training (bf16 AMP, warmup→constant LR, resume)
+  train.py                 # single-GPU training (bf16 AMP, warmup→constant or cosine LR, resume)
   generate.py              # AR generation on held-out sessions
   peft.py                  # LoRA / freezing helpers for fine-tuning
   paths.py                 # the dataset and project roots
