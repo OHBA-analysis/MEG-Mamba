@@ -102,11 +102,6 @@ The `--` stops torchrun reading the training options (it would take `--run` for 
 `--batch-size` is the global batch, split evenly between the GPUs. With `--max-steps-per-epoch`, epochs are
 consecutive chunks of back-to-back shuffled passes (here 8 quarter-pass epochs, one snapshot each).
 
-For tokens that are ordered amplitude bins (mu-law), `--head dmol --n-mix 10` replaces the softmax over the
-tokens with a discretized mixture of logistics ([dmol.py](meg_mamba/dmol.py)): the model predicts `n_mix`
-logistic distributions over the amplitude axis and a token's probability is their mass over its bin. The loss
-is still the cross-entropy over the same tokens, so it compares directly with the softmax head's.
-
 `--no-session-embedding` builds MEG-Mamba without the session embedding, so it is conditioned on the context
 alone; pair it with a longer `--seq-len` (e.g. 15000, 60 s). For such models, `generate --n-burn-in N` generates N
 extra steps after the context and marks them for dropping, so the evaluated rollout has no real data within the
