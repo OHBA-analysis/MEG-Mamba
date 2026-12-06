@@ -19,5 +19,11 @@ cd "$MEG_MAMBA_REPO"
 echo "Host: $(hostname) | job ${SLURM_JOB_ID:-} | env: ${CONDA_DEFAULT_ENV:-} | $(date)"
 echo "Repo: $(git rev-parse --abbrev-ref HEAD) @ $(git rev-parse --short HEAD)"
 command -v nvidia-smi >/dev/null && nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
-echo "python -m meg_mamba.$MM_MODULE $*"
-python -m "meg_mamba.$MM_MODULE" "$@"
+NGPU=${SLURM_GPUS_ON_NODE:-1}
+if [ "$MM_MODULE" = train ] && [ "$NGPU" -gt 1 ]; then
+    echo "torchrun --nproc_per_node=$NGPU -m meg_mamba.$MM_MODULE -- $*"
+    torchrun --standalone --nproc_per_node="$NGPU" -m "meg_mamba.$MM_MODULE" -- "$@"
+else
+    echo "python -m meg_mamba.$MM_MODULE $*"
+    python -m "meg_mamba.$MM_MODULE" "$@"
+fi

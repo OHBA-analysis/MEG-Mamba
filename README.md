@@ -87,6 +87,21 @@ python -m meg_mamba.train --model meg-mamba --inputs v1-camcan-rest --run v1-res
 python -m meg_mamba.generate --model meg-mamba --run v1-rest --checkpoint snapshot_e3.pt
 ```
 
+MEG-Mamba-2 (`--model meg-mamba-2`) trains on joint `(T, n_parcels)` windows; its defaults are a global batch
+of 128 windows for 4 GPUs. `prepare --token-file` writes all tokens to one file that the training processes
+memory-map. Multi-GPU training on one node:
+
+```bash
+python -m meg_mamba.prepare --release v2 --tokenization mulaw --split train,val --holdout-split val \
+    --feature-bins 64 --token-file --name v2-mulaw
+torchrun --standalone --nproc_per_node=4 -m meg_mamba.train -- --model meg-mamba-2 --inputs v2-mulaw --run v1 \
+    --epochs 8 --max-steps-per-epoch 1730
+```
+
+The `--` stops torchrun reading the training options (it would take `--run` for its own `--run-path`).
+`--batch-size` is the global batch, split evenly between the GPUs. With `--max-steps-per-epoch`, epochs are
+consecutive chunks of back-to-back shuffled passes (here 8 quarter-pass epochs, one snapshot each).
+
 Each run records its arguments, inputs and the repo branch/commit (`training_config.json`, `launches.jsonl`).
 
 On a Slurm cluster, `slurm/submit.sh <cluster> {prepare|train|generate} ...` sets the roots and resources from `slurm/<cluster>/env.sh` (Isambard-AI and Oxford BMRC are provided) and writes the job log next to the outputs. See the header of [submit.sh](slurm/submit.sh).
@@ -115,11 +130,12 @@ Practical constraints for the Mamba-3 MIMO kernels (TileLang) on A100 (sm_80) an
 ```
 meg_mamba/
   models/meg_mamba.py      # MEGMamba (+ its arguments and training defaults)
+  models/meg_mamba_2.py    # MEGMamba2: private per-parcel path + shared latent stream
   models/__init__.py       # model registry, load_model()
   prepare.py               # build inputs: manifest, held-out sessions, session features
   features.py              # per-(session, parcel) token features; featurize_session()
-  data.py                  # per-channel dataset + dataloaders
-  train.py                 # single-GPU training (bf16 AMP, warmup→constant or cosine LR, resume)
+  data.py                  # per-channel / joint datasets + dataloaders (optionally memory-mapped tokens)
+  train.py                 # training on one or several GPUs (bf16 AMP, warmup → constant / cosine / WSD LR, resume)
   generate.py              # AR generation on held-out sessions
   peft.py                  # LoRA / freezing helpers for fine-tuning
   paths.py                 # the dataset and project roots

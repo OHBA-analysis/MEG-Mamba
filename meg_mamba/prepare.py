@@ -8,6 +8,8 @@ sessions by split / dataset / task, and writes ``<project>/inputs/<name>/``:
     session_features.npz           per-(session, parcel) feature table (features.py)
     session_feature_transform.npz  the frozen feature transform
     prepare_config.json            the arguments used + the repo commit
+    tokens.u8                      (with --token-file) every session's tokens in one uint8 file,
+                                   (total samples, n_parcels), each entry's rows starting at its "offset"
 
 Each tokenization of a release has its own directory,
 ``<release>/<tokenization>/{model,tokenized}/``; a session's tokens are at
@@ -21,6 +23,11 @@ Examples (MEG-Mamba, CamCAN rest from v1):
     python -m meg_mamba.prepare --release v1 --tokenization etkn_causal --dataset camcan --task rest
     python -m meg_mamba.prepare --release v1 --tokenization mulaw --dataset camcan --task rest \
         --feature-bins 64
+
+MEG-Mamba-2, all of v2 with the release's validation split held out:
+
+    python -m meg_mamba.prepare --release v2 --tokenization mulaw --split train,val \
+        --holdout-split val --feature-bins 64 --token-file --name v2-mulaw
 """
 
 import argparse
@@ -88,6 +95,7 @@ def scan_sessions(rows, release, tokenization):
             "task": r["task"],
             "age": _age(r["age"]),
             "sex": r["sex"],
+            "split": r["split"],
             "tokens_file": tokens_file(release, tokenization, r),
         }
         with h5py.File(tokens_path(entry), "r") as h:
@@ -99,6 +107,26 @@ def scan_sessions(rows, release, tokenization):
         entry["n_samples"] = int(T)
         entries.append(entry)
     return entries, n_parcels
+
+
+def write_token_file(entries, n_parcels, path):
+    """Concatenate every session's tokens into one uint8 file; sets each entry's ``offset``."""
+    total = sum(e["n_samples"] for e in entries)
+    tmp = Path(str(path) + ".tmp")
+    mm = np.memmap(tmp, dtype=np.uint8, mode="w+", shape=(total, n_parcels))
+    offset = 0
+    for i, e in enumerate(entries):
+        with h5py.File(tokens_path(e), "r") as h:
+            mm[offset:offset + e["n_samples"]] = h["tokens"][:]
+        e["offset"] = offset
+        offset += e["n_samples"]
+        if (i + 1) % 1000 == 0:
+            print(f"  token file: {i + 1}/{len(entries)} sessions", flush=True)
+    mm.flush()
+    del mm
+    tmp.replace(path)
+    print(f"  token file: {path} ({total * n_parcels / 1e9:.1f} GB)")
+    return total
 
 
 def holdout_sessions(entries, by, frac, seed):
@@ -129,10 +157,16 @@ def main():
     p.add_argument("--name", default=None,
                    help="inputs directory name (default: <release>-<tokenization>-<dataset>-<task>, "
                         "'all' for unset)")
+    p.add_argument("--holdout-split", default=None,
+                   help="comma list of manifest splits to hold out (e.g. val); replaces the random "
+                        "--holdout-by/--holdout-frac selection")
     p.add_argument("--holdout-by", choices=["session", "subject"], default="session")
     p.add_argument("--holdout-frac", type=float, default=0.1)
     p.add_argument("--holdout-seed", type=int, default=42)
     p.add_argument("--bigram-pca", type=int, default=200)
+    p.add_argument("--token-file", action="store_true",
+                   help="also write tokens.u8 (all sessions' tokens in one file), which training "
+                        "memory-maps instead of loading every .h5 into each process's RAM")
     p.add_argument("--feature-bins", type=int, default=None,
                    help="session features count token ids in this many contiguous groups "
                         "(default: the vocab size); for tokenizations whose ids are ordered "
@@ -166,14 +200,27 @@ def main():
         "tokenization": args.tokenization,
         "selection": {"split": args.split, "dataset": args.dataset, "task": args.task},
     }
-    out.mkdir(parents=True, exist_ok=True)
-    torch.save(manifest, out / "manifest.pt")
+    if args.holdout_split:
+        splits = args.holdout_split.split(",")
+        held = [e["index"] for e in entries if e["split"] in splits]
+        if not held or len(held) == len(entries):
+            raise SystemExit(f"--holdout-split {args.holdout_split!r} must select some but not all sessions")
+        record = {"by": "split", "splits": splits}
+        rule = f"split {args.holdout_split}"
+    else:
+        held = holdout_sessions(entries, args.holdout_by, args.holdout_frac, args.holdout_seed)
+        record = {"by": args.holdout_by, "seed": args.holdout_seed, "frac": args.holdout_frac}
+        rule = f"by {args.holdout_by}, seed {args.holdout_seed}"
 
-    held = holdout_sessions(entries, args.holdout_by, args.holdout_frac, args.holdout_seed)
+    out.mkdir(parents=True, exist_ok=True)
+    if args.token_file:
+        write_token_file(entries, n_parcels, out / "tokens.u8")
+        manifest["token_file"] = "tokens.u8"
+    torch.save(manifest, out / "manifest.pt.tmp")
+    (out / "manifest.pt.tmp").replace(out / "manifest.pt")
     (out / "holdout_sessions.json").write_text(json.dumps(
-        {"by": args.holdout_by, "seed": args.holdout_seed, "frac": args.holdout_frac,
-         "n_total": len(entries), "sessions": held}, indent=2))
-    print(f"  held out: {len(held)}/{len(entries)} sessions (by {args.holdout_by}, seed {args.holdout_seed})")
+        {**record, "n_total": len(entries), "sessions": held}, indent=2))
+    print(f"  held out: {len(held)}/{len(entries)} sessions ({rule})")
 
     compute_session_features(manifest, held, out, bigram_pca=args.bigram_pca,
                              feature_bins=args.feature_bins)

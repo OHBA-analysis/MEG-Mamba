@@ -1,7 +1,9 @@
 """Model registry.
 
 Each model module provides ``MODEL_CLASS``, ``TRAIN_DEFAULTS``, ``add_args(parser)``
-and ``model_kwargs(args, n_parcels, vocab_size, sess_emb_feat_dim)``.
+and ``model_kwargs(args, n_parcels, vocab_size, sess_emb_feat_dim)``. ``MODEL_CLASS``
+has ``data_layout`` ("channel": one parcel's window per example; "joint": all
+parcels' ``(T, C)`` window per example) and ``batch_loss(batch)``.
 
 A checkpoint directory holds ``model_config.json`` (the ``__init__`` kwargs plus
 ``"model"``, the registry name). Configs without ``"model"`` are ``meg-mamba``.
@@ -16,6 +18,7 @@ import torch
 
 MODELS = {
     "meg-mamba": "meg_mamba.models.meg_mamba",
+    "meg-mamba-2": "meg_mamba.models.meg_mamba_2",
 }
 
 

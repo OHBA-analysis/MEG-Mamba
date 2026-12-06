@@ -73,6 +73,8 @@ class SwiGLUFFN(nn.Module):
 class MEGMamba(nn.Module):
     """MEG-Mamba."""
 
+    data_layout = "channel"
+
     def __init__(
         self,
         n_parcels=100,
@@ -322,6 +324,11 @@ class MEGMamba(nn.Module):
         }
 
         return loss, metrics
+
+    def batch_loss(self, batch):
+        """Loss and metrics for a device batch from the per-channel data layout."""
+        logits = self(batch["input_seq"], batch["channel_id"], session_ids=batch["session_id"])
+        return self.loss_from_output(logits, batch["target_seq"])
 
 
 # ---- Registry hooks (meg_mamba.models) ---------------------------------------
