@@ -20,7 +20,9 @@ further private layers and the head.
 
 The decoder starts at zero, so at initialisation the model is a channel-independent
 MEG-Mamba and the coupling is learned on top. ``session_decoder=False`` drops the
-session scale-and-shift (γ, β).
+session scale-and-shift (γ, β). ``sess_emb_feat_dim=0`` drops the session
+embedding and with it the scale-and-shift, so the model is conditioned on the
+context alone.
 
 Shapes:
     input  tokens : (B, T, C) int64,   session_ids : (B,) int64
@@ -69,7 +71,7 @@ class MEGMamba2(nn.Module):
     ):
         super().__init__()
         if not sess_emb_feat_dim:
-            raise ValueError("sess_emb_feat_dim must be > 0 (per-(session, parcel) feature width).")
+            session_decoder = False
         if n_layers < 1 or n_private_layers < 1:
             raise ValueError("n_layers and n_private_layers must be >= 1.")
         for name, width in (("d_private", d_private), ("d_model", d_model)):
@@ -98,13 +100,16 @@ class MEGMamba2(nn.Module):
         # Private per-parcel path.
         self.token_emb = nn.Embedding(vocab_size, d_private)
         self.channel_emb = nn.Embedding(n_parcels, d_private)
-        self.sess_emb_mlp = nn.Sequential(
-            nn.Linear(sess_emb_feat_dim, sess_emb_hidden_dim),
-            nn.GELU(),
-            nn.Linear(sess_emb_hidden_dim, sess_emb_hidden_dim),
-            nn.GELU(),
-            nn.Linear(sess_emb_hidden_dim, d_private),
-        )
+        if sess_emb_feat_dim:
+            self.sess_emb_mlp = nn.Sequential(
+                nn.Linear(sess_emb_feat_dim, sess_emb_hidden_dim),
+                nn.GELU(),
+                nn.Linear(sess_emb_hidden_dim, sess_emb_hidden_dim),
+                nn.GELU(),
+                nn.Linear(sess_emb_hidden_dim, d_private),
+            )
+        else:
+            self.sess_emb_mlp = None
         self.register_buffer("session_features", torch.zeros(0), persistent=False)
         self.private_mamba_norms = nn.ModuleList([RMSNorm(d_private) for _ in range(n_private_layers)])
         # layer_idx keys the inference cache, so it is unique across the three stacks.
@@ -155,8 +160,9 @@ class MEGMamba2(nn.Module):
         with torch.no_grad():
             nn.init.normal_(self.token_emb.weight, mean=0.0, std=0.02)
             nn.init.normal_(self.channel_emb.weight, mean=0.0, std=0.02)
-            nn.init.normal_(self.sess_emb_mlp[-1].weight, mean=0.0, std=0.02)
-            nn.init.zeros_(self.sess_emb_mlp[-1].bias)
+            if self.sess_emb_mlp is not None:
+                nn.init.normal_(self.sess_emb_mlp[-1].weight, mean=0.0, std=0.02)
+                nn.init.zeros_(self.sess_emb_mlp[-1].bias)
             for m in (*self.private_mamba_blocks, *self.post_mamba_blocks):
                 m.out_proj.weight.mul_(private_scale)
             out_ffns = () if self.n_post_layers else (self.out_ffn,)
@@ -186,15 +192,17 @@ class MEGMamba2(nn.Module):
 
     def _embed(self, tokens, session_ids):
         """(B, T, C) tokens → per-parcel rows (B·C, T, d_private), row = b·C + c,
-        and each row's (B·C, d_private) session embedding."""
+        and each row's (B·C, d_private) session embedding (None without one)."""
+        B, T, C = tokens.shape
+        x = tokens.transpose(1, 2).reshape(B * C, T)
+        cid = torch.arange(C, device=tokens.device).repeat(B)
+        if self.sess_emb_mlp is None:
+            return self.token_emb(x) + self.channel_emb(cid).unsqueeze(1), None
         if self.session_features.numel() == 0:
             raise RuntimeError(
                 "session feature table is empty — call set_session_features(table) after "
                 "constructing/loading the model (it is not restored from the checkpoint)."
             )
-        B, T, C = tokens.shape
-        x = tokens.transpose(1, 2).reshape(B * C, T)
-        cid = torch.arange(C, device=tokens.device).repeat(B)
         sid = session_ids.repeat_interleave(C)
         sess = self.sess_emb_mlp(self.session_features[sid, cid])
         h = self.token_emb(x) + self.channel_emb(cid).unsqueeze(1) + sess.unsqueeze(1)
@@ -313,6 +321,8 @@ def add_args(p):
     g.add_argument("--loss-start", type=int, default=50)
     g.add_argument("--sess-emb-hidden-dim", type=int, default=128,
                    help="hidden width of the session-embedding MLP (features -> session emb)")
+    g.add_argument("--no-session-embedding", action="store_true",
+                   help="no session embedding (and so no session scale-and-shift): condition on the context alone")
 
 
 def model_kwargs(args, n_parcels, vocab_size, sess_emb_feat_dim):
@@ -332,6 +342,6 @@ def model_kwargs(args, n_parcels, vocab_size, sess_emb_feat_dim):
         mimo_rank=args.mimo_rank,
         is_outproj_norm=True,
         loss_start=args.loss_start,
-        sess_emb_feat_dim=sess_emb_feat_dim,
+        sess_emb_feat_dim=0 if args.no_session_embedding else sess_emb_feat_dim,
         sess_emb_hidden_dim=args.sess_emb_hidden_dim,
     )
