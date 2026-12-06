@@ -43,7 +43,7 @@ def load_model(checkpoint, device="cpu", session_features=None):
     state = torch.load(checkpoint, map_location="cpu", weights_only=True)
     model.load_state_dict(state["model"] if "model" in state else state)
     model = model.to(device).eval()
-    if session_features is not None:
+    if session_features is not None and getattr(model, "sess_emb_feat_dim", None) != 0:
         table = torch.tensor(np.load(session_features)["feat"], dtype=torch.float32)
         model.set_session_features(table)
     model.registry_name = name

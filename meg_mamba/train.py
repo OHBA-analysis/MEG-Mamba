@@ -269,7 +269,8 @@ def main():
     # Model
     model_kwargs = spec.model_kwargs(args, n_parcels, vocab_size, sess_emb_feat_dim)
     model = spec.MODEL_CLASS(**model_kwargs).to(device)
-    model.set_session_features(cond_table)
+    if model_kwargs.get("sess_emb_feat_dim", sess_emb_feat_dim):
+        model.set_session_features(cond_table)
     step_loss = BatchLoss(model)
     if distributed:
         # Every process installs the same session-feature table, so buffers aren't re-broadcast each step.
@@ -277,7 +278,7 @@ def main():
 
     n_params = sum(p.numel() for p in model.parameters())
     print(f"{args.model}: {n_params/1e6:.2f}M params, {len(holdout_sessions)} sessions "
-          f"held out (validation), sess_emb_feat_dim={sess_emb_feat_dim}, {world_size} GPU(s)")
+          f"held out (validation), sess_emb_feat_dim={model_kwargs.get('sess_emb_feat_dim', sess_emb_feat_dim)}, {world_size} GPU(s)")
 
     if main_process:
         (out / "model_config.json").write_text(json.dumps({"model": args.model, **model_kwargs}, indent=2))

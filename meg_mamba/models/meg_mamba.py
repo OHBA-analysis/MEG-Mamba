@@ -112,21 +112,20 @@ class MEGMamba(nn.Module):
         self.loss_start = loss_start
         self.sess_emb_feat_dim = sess_emb_feat_dim
 
-        if not sess_emb_feat_dim:
-            raise ValueError(
-                "sess_emb_feat_dim must be > 0 (precomputed-feature conditioning)."
-            )
-
-        # Embeddings
+        # Embeddings. sess_emb_feat_dim=0 builds the model without the session
+        # embedding (conditioned on the context alone).
         self.token_emb = nn.Embedding(vocab_size, d_model)
         self.channel_emb = nn.Embedding(n_parcels, d_model)
-        self.sess_emb_mlp = nn.Sequential(
-            nn.Linear(sess_emb_feat_dim, sess_emb_hidden_dim),
-            nn.GELU(),
-            nn.Linear(sess_emb_hidden_dim, sess_emb_hidden_dim),
-            nn.GELU(),
-            nn.Linear(sess_emb_hidden_dim, d_model),
-        )
+        if sess_emb_feat_dim:
+            self.sess_emb_mlp = nn.Sequential(
+                nn.Linear(sess_emb_feat_dim, sess_emb_hidden_dim),
+                nn.GELU(),
+                nn.Linear(sess_emb_hidden_dim, sess_emb_hidden_dim),
+                nn.GELU(),
+                nn.Linear(sess_emb_hidden_dim, d_model),
+            )
+        else:
+            self.sess_emb_mlp = None
 
         self.register_buffer("session_features", torch.zeros(0), persistent=False)
 
@@ -183,8 +182,9 @@ class MEGMamba(nn.Module):
 
             # Start the embedding MLP near zero (mirrors the std=0.02 embedding init)
             # so the backbone warms up before the session term kicks in.
-            nn.init.normal_(self.sess_emb_mlp[-1].weight, mean=0.0, std=0.02)
-            nn.init.zeros_(self.sess_emb_mlp[-1].bias)
+            if self.sess_emb_mlp is not None:
+                nn.init.normal_(self.sess_emb_mlp[-1].weight, mean=0.0, std=0.02)
+                nn.init.zeros_(self.sess_emb_mlp[-1].bias)
             for ffn in self.ffns:
                 ffn.w_out.weight.mul_(scale)
             for m in self.mamba_blocks:
@@ -244,15 +244,17 @@ class MEGMamba(nn.Module):
         time-varying stimulus term). Unknown ``**cond`` kwargs are ignored here so
         forward() can thread them through uniformly.
         """
+        h = self.token_emb(tokens)  # (N, L, d_model)
+        h = h + self.channel_emb(channel_ids).unsqueeze(1)
+        if self.sess_emb_mlp is None:
+            return h
         if self.session_features.numel() == 0:
             raise RuntimeError(
                 "session feature table is empty — call set_session_features(table) "
                 "after constructing/loading the model (it is a non-persistent "
                 "buffer, so it is not restored from the checkpoint)."
             )
-        h = self.token_emb(tokens)  # (N, L, d_model)
-        # Additive channel + feature-derived session conditioning, broadcast over L.
-        h = h + self.channel_emb(channel_ids).unsqueeze(1)
+        # Additive feature-derived session conditioning, broadcast over L.
         feats = self.session_features[
             session_ids, channel_ids
         ]  # (N, sess_emb_feat_dim)
@@ -429,6 +431,8 @@ def add_args(p):
                    help="output head: softmax over the tokens, or dmol (discretized mixture of "
                         "logistics; needs ordered amplitude-bin tokens such as mu-law)")
     g.add_argument("--n-mix", type=int, default=10, help="mixture components of the dmol head")
+    g.add_argument("--no-session-embedding", action="store_true",
+                   help="no session embedding: condition on the context alone")
 
 
 def model_kwargs(args, n_parcels, vocab_size, sess_emb_feat_dim):
@@ -444,7 +448,7 @@ def model_kwargs(args, n_parcels, vocab_size, sess_emb_feat_dim):
         mimo_rank=args.mimo_rank,
         is_outproj_norm=True,
         loss_start=args.loss_start,
-        sess_emb_feat_dim=sess_emb_feat_dim,
+        sess_emb_feat_dim=0 if args.no_session_embedding else sess_emb_feat_dim,
         sess_emb_hidden_dim=args.sess_emb_hidden_dim,
         head=args.head,
         n_mix=args.n_mix,

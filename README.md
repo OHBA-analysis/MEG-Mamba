@@ -107,6 +107,11 @@ tokens with a discretized mixture of logistics ([dmol.py](meg_mamba/dmol.py)): t
 logistic distributions over the amplitude axis and a token's probability is their mass over its bin. The loss
 is still the cross-entropy over the same tokens, so it compares directly with the softmax head's.
 
+`--no-session-embedding` builds MEG-Mamba without the session embedding, so it is conditioned on the context
+alone; pair it with a longer `--seq-len` (e.g. 15000, 60 s). For such models, `generate --n-burn-in N` generates N
+extra steps after the context and marks them for dropping, so the evaluated rollout has no real data within the
+training window (e.g. `--n-context 15000 --n-burn-in 15000 --n-generate 15000`).
+
 Each run records its arguments, inputs and the repo branch/commit (`training_config.json`, `launches.jsonl`).
 
 On a Slurm cluster, `slurm/submit.sh <cluster> {prepare|train|generate} ...` sets the roots and resources from `slurm/<cluster>/env.sh` (Isambard-AI and Oxford BMRC are provided) and writes the job log next to the outputs. See the header of [submit.sh](slurm/submit.sh).

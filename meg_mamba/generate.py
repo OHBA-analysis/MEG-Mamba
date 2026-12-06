@@ -4,7 +4,10 @@ The held-out sessions (``holdout_sessions.json`` in the run's inputs) never appe
 in training. For each we take a random ``n_context + n_generate`` window of its
 recording, condition on the first ``n_context`` real tokens of that window plus the
 session's channel + session ids (which index the feature table), then
-autoregressively generate ``n_generate`` more tokens per channel. Channel-layout
+autoregressively generate ``n_generate`` more tokens per channel. With
+``--n-burn-in N`` the window is ``n_context + N + n_generate`` long and N extra tokens
+are generated before the ``n_generate`` that are evaluated; the output records
+``n_burn_in`` so downstream code drops them with the context. Channel-layout
 models (MEG-Mamba) roll out each channel independently; joint-layout models
 (MEG-Mamba-2) roll out all channels together, sampling every channel's next token
 from one step of the model. Saves one ``*_gen.npz`` per session (``generated`` and
@@ -205,6 +208,9 @@ def main():
     p.add_argument("--output-dir", default=None)
     p.add_argument("--n-context", type=int, default=1000)   # 4 s @ 250 Hz
     p.add_argument("--n-generate", type=int, default=7500)  # 30 s self-conditioned
+    p.add_argument("--n-burn-in", type=int, default=0,
+                   help="extra generated steps between the context and the saved rollout; "
+                        "they are generated but marked for dropping (n_burn_in in the output)")
     p.add_argument("--session-batch", type=int, default=4,
                    help="held-out sessions per chunk; per-channel kernel batch = session_batch x n_parcels.")
     p.add_argument("--temperature", type=float, default=1.0)
@@ -248,7 +254,7 @@ def main():
     cfg_name = "generate_config.json" if chunks is None else f"generate_config.chunks-{args.chunks.replace(',', '+')}.json"
     (out / cfg_name).write_text(json.dumps(
         {**vars(args), "run_dir": str(rdir), "inputs_dir": str(in_dir), "git": git_info()}, indent=2))
-    total_len = args.n_context + args.n_generate
+    total_len = args.n_context + args.n_burn_in + args.n_generate
     eval_set = set(holdout_sessions)
     entries = [(int(e["index"]), e) for e in manifest["entries"] if int(e["index"]) in eval_set]
     if args.max_sessions and len(entries) > args.max_sessions:
@@ -265,7 +271,7 @@ def main():
                     picked.append(by_dataset[name].pop())
         entries = sorted(picked, key=lambda item: item[0])
     print(f"Generating for {len(entries)} eval sessions "
-          f"(n_context={args.n_context}, n_generate={args.n_generate}, "
+          f"(n_context={args.n_context}, n_burn_in={args.n_burn_in}, n_generate={args.n_generate}, "
           f"session_batch={args.session_batch})")
 
     n_done = 0
@@ -294,13 +300,14 @@ def main():
                         seed=args.seed + chunk_idx)  # independent sampling stream per chunk
         if model.data_layout == "joint":
             context = torch.from_numpy(np.stack(contexts)).transpose(1, 2)  # (B, n_ctx, C)
-            gen = generate_joint(model, context, args.n_generate, torch.tensor(sess), **sampling)
+            gen = generate_joint(model, context, args.n_burn_in + args.n_generate, torch.tensor(sess), **sampling)
             gen = gen.transpose(1, 2).cpu().numpy()  # (B, C, total_len)
         else:
             context = torch.from_numpy(np.stack(contexts)).reshape(B * C, args.n_context)  # (B*C, n_ctx)
             channel_ids = torch.arange(C).repeat(B)  # (B*C,)
             session_ids = torch.tensor(sess).repeat_interleave(C)  # (B*C,) session idx per row
-            gen = generate(model, context, channel_ids, args.n_generate, session_ids=session_ids, **sampling)
+            gen = generate(model, context, channel_ids, args.n_burn_in + args.n_generate,
+                           session_ids=session_ids, **sampling)
             gen = gen.cpu().numpy().reshape(B, C, total_len)  # (B, C, total_len)
 
         for j, sid in enumerate(sids):
@@ -309,7 +316,7 @@ def main():
                 out / f"{_safe_name(sid)}_gen.npz",
                 generated=gen[j].T.astype(np.int32),  # (total_len, C)
                 real=reals[j].astype(np.int32),  # (total_len, C)
-                session_id=sid, n_context=args.n_context,
+                session_id=sid, n_context=args.n_context, n_burn_in=args.n_burn_in,
                 sfreq=manifest.get("sfreq", 250),
             )
             n_done += 1
