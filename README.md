@@ -102,6 +102,11 @@ The `--` stops torchrun reading the training options (it would take `--run` for 
 `--batch-size` is the global batch, split evenly between the GPUs. With `--max-steps-per-epoch`, epochs are
 consecutive chunks of back-to-back shuffled passes (here 8 quarter-pass epochs, one snapshot each).
 
+For tokens that are ordered amplitude bins (mu-law), `--head dmol --n-mix 10` replaces the softmax over the
+tokens with a discretized mixture of logistics ([dmol.py](meg_mamba/dmol.py)): the model predicts `n_mix`
+logistic distributions over the amplitude axis and a token's probability is their mass over its bin. The loss
+is still the cross-entropy over the same tokens, so it compares directly with the softmax head's.
+
 Each run records its arguments, inputs and the repo branch/commit (`training_config.json`, `launches.jsonl`).
 
 On a Slurm cluster, `slurm/submit.sh <cluster> {prepare|train|generate} ...` sets the roots and resources from `slurm/<cluster>/env.sh` (Isambard-AI and Oxford BMRC are provided) and writes the job log next to the outputs. See the header of [submit.sh](slurm/submit.sh).

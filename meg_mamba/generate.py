@@ -57,6 +57,12 @@ def _filter_logits(logits, top_k=0, top_p=1.0):
     return logits
 
 
+def _sampling_logits(model, out):
+    """(..., V) logits from the model output (models with a non-logit head define output_logits)."""
+    f = getattr(model, "output_logits", None)
+    return f(out) if f is not None else out
+
+
 def _sample(logits, temperature=1.0, top_k=0, top_p=1.0, generator=None):
     """Sample one token per row. logits (M, V) → (M,)."""
     logits = logits / max(temperature, 1e-6)
@@ -113,7 +119,7 @@ def generate(
     )  # (M, n_ctx, V)
     inference_params.seqlen_offset = n_ctx  # → step mode hereafter
 
-    next_tok = _sample(logits[:, -1], temperature, top_k, top_p, gen)  # (M,)
+    next_tok = _sample(_sampling_logits(model, logits[:, -1]), temperature, top_k, top_p, gen)  # (M,)
     out = [next_tok]
     for _ in range(n_generate - 1):
         logits = model(
@@ -123,7 +129,7 @@ def generate(
             session_ids=session_ids
         )  # (M, 1, V)
         inference_params.seqlen_offset += 1
-        next_tok = _sample(logits[:, 0], temperature, top_k, top_p, gen)
+        next_tok = _sample(_sampling_logits(model, logits[:, 0]), temperature, top_k, top_p, gen)
         out.append(next_tok)
 
     generated = torch.stack(out, dim=1)  # (M, n_generate)

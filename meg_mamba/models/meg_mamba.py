@@ -31,6 +31,12 @@ import torch.nn.functional as F
 from mamba_ssm import Mamba3
 from mamba_ssm.ops.triton.layer_norm import RMSNorm
 
+from .. import dmol
+
+HEADS = ("softmax", "dmol")
+DMOL_TRAIN_METRIC_POSITIONS = 32768  # positions per training batch used for the full-distribution metrics
+DMOL_METRIC_CHUNK = 8192
+
 # Upstream Mamba3.step() expects 2D (B, D) input but forward() passes 3D
 # (B, 1, D); patch it to squeeze/unsqueeze so single-step generation works.
 _original_mamba3_step = Mamba3.step
@@ -89,10 +95,18 @@ class MEGMamba(nn.Module):
         loss_start=50,
         sess_emb_feat_dim=0,
         sess_emb_hidden_dim=128,
+        head="softmax",
+        n_mix=10,
     ):
         super().__init__()
+        if head not in HEADS:
+            raise ValueError(f"head must be one of {HEADS}, got {head!r}")
+        if head == "dmol" and n_mix < 1:
+            raise ValueError(f"n_mix must be >= 1, got {n_mix}")
         self.n_parcels = n_parcels
         self.vocab_size = vocab_size
+        self.head_type = head
+        self.n_mix = n_mix
         self.d_model = d_model
         self.n_layers = n_layers
         self.loss_start = loss_start
@@ -142,8 +156,13 @@ class MEGMamba(nn.Module):
         )
         self.final_norm = RMSNorm(d_model)
 
-        # Output head
-        self.head = nn.Linear(d_model, vocab_size)
+        # Output head: logits over the V tokens (softmax), or the parameters of a
+        # discretized mixture of logistics over the ordered amplitude bins (dmol)
+        if head == "dmol":
+            self.head = nn.Linear(d_model, 3 * n_mix)
+            self.register_buffer("bin_edges", dmol.bin_edges(vocab_size), persistent=False)
+        else:
+            self.head = nn.Linear(d_model, vocab_size)
 
         self._init_weights()
 
@@ -171,9 +190,15 @@ class MEGMamba(nn.Module):
             for m in self.mamba_blocks:
                 m.out_proj.weight.mul_(scale)
 
-            # Small head init so initial predictions are near-uniform (CE ≈ logV).
+            # Small head init so initial predictions are broad: near-uniform for
+            # softmax (CE ≈ logV); for dmol, equal weights, centres spread over
+            # [-0.6, 0.6] and scale 0.2 (in mu-law units).
             self.head.weight.mul_(scale)
             self.head.bias.zero_()
+            if self.head_type == "dmol":
+                K = self.n_mix
+                self.head.bias[K:2 * K] = torch.linspace(-0.6, 0.6, K)
+                self.head.bias[2 * K:] = math.log(0.2)
 
     def set_session_features(self, table):
         """Install the per-(session, parcel) feature table for feature conditioning.
@@ -244,12 +269,24 @@ class MEGMamba(nn.Module):
         return h
 
     def readout(self, h, **cond):
-        """final RMSNorm → shared head → (N, L, V).
+        """final RMSNorm → shared head → (N, L, V) logits, or (N, L, 3·n_mix) for dmol.
 
-        Subclasses override to inject OUTPUT-side conditioning before the head
-        (kernel-safe; no gradient through the scan). ``**cond`` ignored here.
+        The dmol head runs in float32 (bf16 resolves only about one bin width
+        near ±1). Subclasses override to inject OUTPUT-side conditioning before the
+        head (kernel-safe; no gradient through the scan). ``**cond`` ignored here.
         """
-        return self.head(self.final_norm(h))
+        h = self.final_norm(h)
+        if self.head_type == "dmol":
+            with torch.autocast(device_type=h.device.type, enabled=False):
+                return self.head(h.float())
+        return self.head(h)
+
+    def output_logits(self, out):
+        """Sampling logits (..., V) from the model output: the logits themselves, or
+        the dmol log-probabilities of the V bins."""
+        if self.head_type == "dmol":
+            return dmol.log_probs(out, self.bin_edges, self.n_mix)
+        return out
 
     def forward(
         self,
@@ -271,7 +308,8 @@ class MEGMamba(nn.Module):
                 (base model ignores them; subclasses consume them).
 
         Returns:
-            logits: (N, L, V) next-step token logits.
+            (N, L, V) next-step token logits; for the dmol head, (N, L, 3·n_mix)
+            mixture parameters (``output_logits`` turns them into (N, L, V)).
         """
         h = self.embed(tokens, channel_ids, session_ids, **cond)
         h = self.backbone(h, inference_params=inference_params)
@@ -284,7 +322,7 @@ class MEGMamba(nn.Module):
         warm up from its zero initial condition.
 
         Args:
-            logits:        (N, L, V) from ``forward``.
+            logits:        (N, L, V) from ``forward`` ((N, L, 3·n_mix) for dmol).
             target_tokens: (N, L) int64 next-step targets.
 
         Returns:
@@ -299,6 +337,8 @@ class MEGMamba(nn.Module):
 
         logits = logits[:, w:]  # (N, L', V)
         target = target_tokens[:, w:]  # (N, L')
+        if self.head_type == "dmol":
+            return self._dmol_loss(logits, target)
 
         V = logits.shape[-1]
         flat_logits = logits.reshape(-1, V)
@@ -323,6 +363,39 @@ class MEGMamba(nn.Module):
             "top1_prob": top1_prob.item(),
         }
 
+        return loss, metrics
+
+    def _dmol_loss(self, out, target):
+        """loss_from_output for the dmol head: out (N, L', 3·n_mix), target (N, L').
+
+        ``ce`` uses every position. entropy / top1 need the full V-bin distribution,
+        so in training mode they use an evenly strided subset of at most
+        DMOL_TRAIN_METRIC_POSITIONS positions; in eval mode, every position.
+        """
+        flat = out.reshape(-1, out.shape[-1])
+        tgt = target.reshape(-1).long()
+        loss = -dmol.target_log_prob(flat, tgt, self.bin_edges, self.n_mix).mean()
+
+        with torch.no_grad():
+            idx = torch.arange(flat.shape[0], device=flat.device)
+            if self.training and len(idx) > DMOL_TRAIN_METRIC_POSITIONS:
+                idx = idx[:: math.ceil(len(idx) / DMOL_TRAIN_METRIC_POSITIONS)]
+            ent = conf = acc = 0.0
+            for c in idx.split(DMOL_METRIC_CHUNK):
+                log_p = dmol.log_probs(flat[c], self.bin_edges, self.n_mix)
+                p = log_p.exp()
+                ent += -(p * log_p).sum().item()
+                conf += p.max(dim=-1).values.sum().item()
+                acc += (log_p.argmax(dim=-1) == tgt[c]).sum().item()
+            n = len(idx)
+
+        metrics = {
+            "ce": loss.item(),
+            "perplexity": loss.exp().item(),
+            "top1_acc": acc / n,
+            "entropy": ent / n,
+            "top1_prob": conf / n,
+        }
         return loss, metrics
 
     def batch_loss(self, batch):
@@ -352,6 +425,10 @@ def add_args(p):
     g.add_argument("--loss-start", type=int, default=50)
     g.add_argument("--sess-emb-hidden-dim", type=int, default=128,
                    help="hidden width of the session-embedding MLP (features -> session emb)")
+    g.add_argument("--head", choices=HEADS, default="softmax",
+                   help="output head: softmax over the tokens, or dmol (discretized mixture of "
+                        "logistics; needs ordered amplitude-bin tokens such as mu-law)")
+    g.add_argument("--n-mix", type=int, default=10, help="mixture components of the dmol head")
 
 
 def model_kwargs(args, n_parcels, vocab_size, sess_emb_feat_dim):
@@ -369,4 +446,6 @@ def model_kwargs(args, n_parcels, vocab_size, sess_emb_feat_dim):
         loss_start=args.loss_start,
         sess_emb_feat_dim=sess_emb_feat_dim,
         sess_emb_hidden_dim=args.sess_emb_hidden_dim,
+        head=args.head,
+        n_mix=args.n_mix,
     )
