@@ -17,7 +17,7 @@ See [weights/meg-mamba](weights/meg-mamba/) for hyperparameters and pretrained m
 
 ## Setup
 
-The core environment is `mamba3` (PyTorch 2.11/cu128, `mamba_ssm` @ `316ed60`):
+The environment is `mamba3` (PyTorch 2.11/cu128, `mamba_ssm` 2.3.2.post1 @ `e9594ce`); see [envs/README.md](envs/README.md):
 
 ```bash
 bash envs/install_mamba3.sh
@@ -25,7 +25,7 @@ conda activate mamba3
 pip install -e .          # the meg_mamba package
 ```
 
-The script works on Linux x86_64 and ARM (aarch64, e.g. GH200 on Isambard-AI). Build on a GPU node. Options are listed at the top of [install_mamba3.sh](envs/install_mamba3.sh).
+Build on a GPU node. The script works on Linux x86_64 and ARM (aarch64, e.g. GH200 on Isambard-AI).
 
 ## Loading the model
 
@@ -136,7 +136,7 @@ meg_mamba/
   paths.py                 # the dataset and project roots
 weights/meg-mamba/         # released model: weights.pt, configs, metrics, session-feature transform, tokenizer/
 slurm/                     # submit.sh + per-cluster settings (isambard/, bmrc/)
-envs/                      # install_mamba3.sh (mamba3)
+envs/                      # install_mamba3.sh + mamba3_requirements.txt (mamba3)
 ```
 
 ## References

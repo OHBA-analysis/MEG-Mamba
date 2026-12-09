@@ -25,6 +25,7 @@ import sys
 import time
 from pathlib import Path
 
+import mamba_ssm
 import numpy as np
 import torch
 import torch.distributed as dist
@@ -280,7 +281,7 @@ def main():
     if main_process:
         (out / "model_config.json").write_text(json.dumps({"model": args.model, **model_kwargs}, indent=2))
         record = {**vars(args), "inputs_dir": str(in_dir), "n_parameters": n_params,
-                  "world_size": world_size, "git": git_info()}
+                  "world_size": world_size, "git": git_info(), "mamba_ssm": mamba_ssm.__version__}
         (out / "training_config.json").write_text(json.dumps(record, indent=2))
         with open(out / "launches.jsonl", "a") as f:  # one line per launch/resume
             f.write(json.dumps({"epochs": args.epochs, "world_size": world_size, **record["git"]}) + "\n")
