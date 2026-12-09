@@ -12,7 +12,7 @@ from pathlib import Path
 import h5py
 import numpy as np
 import torch
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, DistributedSampler, Subset
 
 from .paths import tokens_path
 
@@ -61,7 +61,7 @@ class TokenizedMEGDataset(Dataset):
         window_idx, channel = divmod(idx, self.n_parcels)
         entry_idx, start = self.windows[window_idx]
         stop = start + self.seq_len + 1
-        seq = self.token_store[entry_idx][start:stop, channel].long()
+        seq = _int64(self.token_store[entry_idx][start:stop, channel])
         return {
             "input_seq": seq[:-1],
             "target_seq": seq[1:],
@@ -70,18 +70,24 @@ class TokenizedMEGDataset(Dataset):
         }
 
 
-def _preload_token_store(entries):
-    """Load every session's tokens fully into RAM as int16 (one h5 read per file).
+def _int64(tokens):
+    return torch.from_numpy(np.asarray(tokens, dtype=np.int64))
 
-    Returns a list indexed by entry_idx of (n_samples, n_parcels) int16 tensors.
+
+def _preload_token_store(entries):
+    """Load every session's tokens fully into RAM as uint8 (one h5 read per file).
+
+    Returns a list indexed by entry_idx of (n_samples, n_parcels) uint8 arrays.
     """
     store = []
-    for e in entries:
+    for i, e in enumerate(entries):
         with h5py.File(tokens_path(e), "r") as h:
             arr = h["tokens"][:]  # (T, n_parcels) uint8
-        store.append(torch.from_numpy(arr.astype(np.int16)))
-    n_gb = sum(t.numel() for t in store) * 2 / 1e9
-    print(f"Preloaded {len(store)} sessions into RAM ({n_gb:.1f} GB int16)")
+        store.append(np.ascontiguousarray(arr, dtype=np.uint8))
+        if (i + 1) % 1000 == 0:
+            print(f"  preloaded {i + 1}/{len(entries)} sessions", flush=True)
+    n_gb = sum(t.size for t in store) / 1e9
+    print(f"Preloaded {len(store)} sessions into RAM ({n_gb:.1f} GB uint8)")
     return store
 
 
@@ -91,6 +97,9 @@ def create_dataloaders(
     batch_size=512,
     seq_len=1000,
     num_workers=0,
+    rank=0,
+    world_size=1,
+    seed=0,
 ):
     """Build train + held-out-session DataLoaders from a manifest.
 
@@ -98,8 +107,12 @@ def create_dataloaders(
     training; both sets window their whole recordings. The validation set is
     the held-out sessions.
 
-    ``batch_size`` is the number of channel-sequences per step (= per-step
-    kernel batch rows).
+    ``batch_size`` is the number of channel-sequences per step (= per-step kernel
+    batch rows). With ``world_size > 1`` it is the global batch: each of the
+    ``world_size`` processes gets ``batch_size / world_size`` examples per step from
+    its own shard of a shuffled pass (``DistributedSampler``; call
+    ``train_loader.sampler.set_epoch``), and the validation sessions' examples are
+    split between the processes.
 
     Returns ``(train_loader, val_loader)``.
     """
@@ -128,20 +141,31 @@ def create_dataloaders(
         f"Train: {len(train_entries)} sessions (full time) | "
         f"Val (held-out sessions): {len(hold_entries)} | "
         f"{len(train_ds)} train / {len(val_ds)} val channel-sequences "
-        f"(seq_len={seq_len}, batch={batch_size} rows)"
+        f"(seq_len={seq_len}, batch={batch_size})"
     )
 
     # Worker processes assemble batches in parallel (the preloaded token store is
     # shared copy-on-write after fork). The shuffle order comes from the main
     # process's sampler, so it doesn't depend on num_workers.
     workers = dict(num_workers=num_workers, persistent_workers=num_workers > 0)
-    train_loader = DataLoader(
-        train_ds,
-        batch_size=batch_size,
-        shuffle=True,
-        drop_last=True,
-        **workers,
-    )
-    val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, **workers)
+    if world_size == 1:
+        train_loader = DataLoader(
+            train_ds,
+            batch_size=batch_size,
+            shuffle=True,
+            drop_last=True,
+            **workers,
+        )
+        val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, **workers)
+        return train_loader, val_loader
+
+    if batch_size % world_size:
+        raise ValueError(f"batch_size {batch_size} is not divisible by {world_size} processes")
+    per_rank = batch_size // world_size
+    sampler = DistributedSampler(train_ds, num_replicas=world_size, rank=rank, shuffle=True,
+                                 seed=seed, drop_last=True)
+    train_loader = DataLoader(train_ds, batch_size=per_rank, sampler=sampler, drop_last=True, **workers)
+    val_shard = Subset(val_ds, range(rank, len(val_ds), world_size))
+    val_loader = DataLoader(val_shard, batch_size=per_rank, shuffle=False, **workers)
 
     return train_loader, val_loader

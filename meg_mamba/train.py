@@ -1,7 +1,9 @@
 """Train a model.
 
-Single-GPU training loop with bf16 AMP, linear-warmup → constant LR, best/latest
-checkpointing, periodic snapshots, and resume.
+Training loop with bf16 AMP, linear warmup then a constant, cosine or WSD LR, best/latest
+checkpointing, periodic snapshots, and resume. One GPU with ``python -m meg_mamba.train``;
+several GPUs on one node with ``torchrun --nproc_per_node=N -m meg_mamba.train`` (data
+parallel; ``--batch-size`` is the global batch, split evenly between the GPUs).
 
 Writes to ``$MEG_MAMBA_PROJECT/runs/<model>/<run>/``: ``model_config.json``,
 ``training_config.json`` (every argument, the inputs used and the repo
@@ -14,13 +16,20 @@ Example (the released MEG-Mamba recipe is the default):
 """
 
 import argparse
+import builtins
 import json
+import math
+import os
 import random
+import sys
 import time
 from pathlib import Path
 
 import numpy as np
 import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel
+from torch.utils.data import DistributedSampler
 
 torch.multiprocessing.set_sharing_strategy("file_system")
 
@@ -30,14 +39,55 @@ from .paths import inputs_dir, run_dir
 from .utils import git_info
 
 
-def get_lr(step, warmup_steps, max_lr):
-    """Linear warmup over ``warmup_steps`` then constant ``max_lr``."""
+def get_lr(step, warmup_steps, max_lr, schedule="constant", total_steps=None, min_lr=0.0, decay_steps=0):
+    """Learning rate at ``step``.
+
+    Linear warmup over ``warmup_steps`` to ``max_lr``, then:
+
+    - ``"constant"``: ``max_lr``;
+    - ``"cosine"``: cosine decay from ``max_lr`` to ``min_lr`` at ``total_steps``;
+    - ``"wsd"`` (warmup-stable-decay): ``max_lr`` until ``total_steps - decay_steps``, then a
+      cosine decay to ``min_lr`` at ``total_steps``.
+
+    Held at ``min_lr`` after ``total_steps``.
+    """
     if step < warmup_steps:
         return max_lr * (step + 1) / max(1, warmup_steps)
-    return max_lr
+    if schedule == "constant":
+        return max_lr
+    start = warmup_steps if schedule == "cosine" else max(warmup_steps, total_steps - decay_steps)
+    if step < start:
+        return max_lr
+    progress = min(1.0, (step - start) / max(1, total_steps - start))
+    return min_lr + 0.5 * (max_lr - min_lr) * (1 + math.cos(math.pi * progress))
+
+
+class BatchLoss(torch.nn.Module):
+    """Runs ``model.batch_loss`` as the forward pass, so DistributedDataParallel can wrap it."""
+
+    def __init__(self, model):
+        super().__init__()
+        self.model = model
+
+    def forward(self, batch):
+        return self.model.batch_loss(batch)
+
+
+def batch_stream(loader, first_pass=0):
+    """Shuffled passes over ``loader``, back to back, starting at pass ``first_pass``."""
+    n = first_pass
+    while True:
+        if isinstance(loader.sampler, DistributedSampler):
+            loader.sampler.set_epoch(n)
+        yield from loader
+        n += 1
 
 
 def save_checkpoint(path, model, optimizer, epoch, global_step, best_val):
+    """Write a training checkpoint to ``path`` via a temporary file, so an interrupted save
+    leaves the previous checkpoint intact."""
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
     torch.save(
         {
             "model": model.state_dict(),
@@ -50,12 +100,13 @@ def save_checkpoint(path, model, optimizer, epoch, global_step, best_val):
                 torch.cuda.get_rng_state() if torch.cuda.is_available() else None
             ),
         },
-        path,
+        tmp,
     )
+    tmp.replace(path)
 
 
 @torch.no_grad()
-def evaluate(model, val_loader, device, amp_dtype, max_batches=0):
+def evaluate(model, val_loader, device, amp_dtype, max_batches=0, distributed=False):
     model.eval()
     # Weight each batch's mean by its row count so the final partial batch
     # (val_loader has no drop_last) doesn't get over-weighted. Every sequence is
@@ -64,19 +115,19 @@ def evaluate(model, val_loader, device, amp_dtype, max_batches=0):
     for i, batch in enumerate(val_loader):
         if max_batches and i >= max_batches:
             break
-        x = batch["input_seq"].to(device, non_blocking=True)
-        y = batch["target_seq"].to(device, non_blocking=True)
-        cid = batch["channel_id"].to(device, non_blocking=True)
-        sid = batch["session_id"].to(device, non_blocking=True)
+        batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
         with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=amp_dtype is not None):
-            logits = model(x, cid, session_ids=sid)
-            _, m = model.loss_from_output(logits, y)
-        nb = x.shape[0]
+            _, m = model.batch_loss(batch)
+        nb = batch["input_seq"].shape[0]
         tot_ce += m["ce"] * nb
         tot_top1 += m["top1_acc"] * nb
         tot_ent += m["entropy"] * nb
         tot_conf += m["top1_prob"] * nb
         n += nb
+    if distributed:
+        sums = torch.tensor([tot_ce, tot_top1, tot_ent, tot_conf, n], dtype=torch.float64, device=device)
+        dist.all_reduce(sums)
+        tot_ce, tot_top1, tot_ent, tot_conf, n = sums.tolist()
     model.train()
     return {
         "val_ce": tot_ce / max(1, n),
@@ -87,6 +138,10 @@ def evaluate(model, val_loader, device, amp_dtype, max_batches=0):
 
 
 def parse_args():
+    # torchrun is given "-m meg_mamba.train -- <args>" (its own parser would otherwise
+    # take --run as an abbreviation of --run-path); drop the separator it passes on.
+    if sys.argv[1:2] == ["--"]:
+        del sys.argv[1]
     # The model's own arguments depend on --model, so parse that first.
     pre = argparse.ArgumentParser(add_help=False)
     pre.add_argument("--model", default="meg-mamba", choices=sorted(models.MODELS))
@@ -103,12 +158,20 @@ def parse_args():
     spec.add_args(p)
 
     # Optimizer
-    p.add_argument("--batch-size", type=int, default=512, help="sequences per step (= per-step kernel batch rows)")
+    p.add_argument("--batch-size", type=int, default=512,
+                   help="channel-sequences per step (the global batch, split evenly between the GPUs)")
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--weight-decay", type=float, default=0.01)
     p.add_argument("--warmup-epochs", type=int, default=1)
     p.add_argument("--warmup-steps", type=int, default=None,
                    help="Override warmup length in steps (else warmup_epochs * steps_per_epoch).")
+    p.add_argument("--schedule", default="constant", choices=["constant", "cosine", "wsd"],
+                   help="LR after warmup: constant; cosine decay to --min-lr at the end of --epochs; "
+                        "or wsd, constant then a cosine decay to --min-lr over the last --decay-epochs "
+                        "(the end is set by --epochs, so keep it fixed on resume).")
+    p.add_argument("--decay-epochs", type=float, default=1.0,
+                   help="wsd: length of the final decay, in epochs (of --max-steps-per-epoch steps if set)")
+    p.add_argument("--min-lr", type=float, default=0.0, help="final LR of the cosine / wsd decay")
     p.add_argument("--epochs", type=int, default=15)
     p.add_argument("--grad-clip", type=float, default=1.0)
     p.add_argument("--no-amp", action="store_true", help="Disable bf16 autocast (train in fp32).")
@@ -126,9 +189,11 @@ def parse_args():
     p.add_argument("--num-workers", type=int, default=0,
                    help="DataLoader worker processes assembling batches (0 = main process)")
     p.add_argument("--max-steps-per-epoch", type=int, default=0,
-                   help="stop each epoch after this many steps (0 = full epoch); for smoke tests/benchmarks")
+                   help="fixed-length epochs of this many steps (0 = one full pass per epoch). Epochs "
+                        "are then consecutive chunks of back-to-back shuffled passes, so e.g. 8 "
+                        "epochs of a quarter pass cover the data twice")
     p.add_argument("--max-val-batches", type=int, default=0,
-                   help="evaluate on at most this many held-out batches (0 = all)")
+                   help="evaluate on at most this many held-out batches per GPU (0 = all)")
     p.add_argument("--seed", type=int, default=42,
                    help="RNG seed (Python/NumPy/torch+CUDA) for reproducible data "
                         "order + weight init. NB: the Mamba-3 GPU kernels are not "
@@ -149,10 +214,24 @@ def main():
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    # Data parallel under torchrun: one process per GPU. Only rank 0 prints and writes files.
+    world_size = int(os.environ.get("WORLD_SIZE", 1))
+    rank = int(os.environ.get("RANK", 0))
+    distributed = world_size > 1
+    if distributed:
+        local_rank = int(os.environ["LOCAL_RANK"])
+        torch.cuda.set_device(local_rank)
+        dist.init_process_group("nccl")
+        device = torch.device("cuda", local_rank)
+        if rank:
+            builtins.print = lambda *a, **k: None
+    else:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    main_process = rank == 0
     amp_dtype = None if args.no_amp else torch.bfloat16
     out = run_dir(args.model, args.run)
-    out.mkdir(parents=True, exist_ok=True)
+    if main_process:
+        out.mkdir(parents=True, exist_ok=True)
 
     # Mamba-3 MIMO kernel requires seq_len divisible by chunk_size (8).
     if args.seq_len % 8 != 0:
@@ -180,22 +259,31 @@ def main():
         batch_size=args.batch_size,
         seq_len=args.seq_len,
         num_workers=args.num_workers,
+        rank=rank,
+        world_size=world_size,
+        seed=args.seed,
     )
 
     # Model
     model_kwargs = spec.model_kwargs(args, n_parcels, vocab_size, sess_emb_feat_dim)
     model = spec.MODEL_CLASS(**model_kwargs).to(device)
     model.set_session_features(cond_table)
+    step_loss = BatchLoss(model)
+    if distributed:
+        # Every process installs the same session-feature table, so buffers aren't re-broadcast each step.
+        step_loss = DistributedDataParallel(step_loss, device_ids=[device.index], broadcast_buffers=False)
 
     n_params = sum(p.numel() for p in model.parameters())
     print(f"{args.model}: {n_params/1e6:.2f}M params, {len(holdout_sessions)} sessions "
-          f"held out (validation), sess_emb_feat_dim={sess_emb_feat_dim}")
+          f"held out (validation), sess_emb_feat_dim={sess_emb_feat_dim}, {world_size} GPU(s)")
 
-    (out / "model_config.json").write_text(json.dumps({"model": args.model, **model_kwargs}, indent=2))
-    record = {**vars(args), "inputs_dir": str(in_dir), "n_parameters": n_params, "git": git_info()}
-    (out / "training_config.json").write_text(json.dumps(record, indent=2))
-    with open(out / "launches.jsonl", "a") as f:  # one line per launch/resume
-        f.write(json.dumps({"epochs": args.epochs, **record["git"]}) + "\n")
+    if main_process:
+        (out / "model_config.json").write_text(json.dumps({"model": args.model, **model_kwargs}, indent=2))
+        record = {**vars(args), "inputs_dir": str(in_dir), "n_parameters": n_params,
+                  "world_size": world_size, "git": git_info()}
+        (out / "training_config.json").write_text(json.dumps(record, indent=2))
+        with open(out / "launches.jsonl", "a") as f:  # one line per launch/resume
+            f.write(json.dumps({"epochs": args.epochs, "world_size": world_size, **record["git"]}) + "\n")
 
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=args.lr, weight_decay=args.weight_decay,
@@ -230,31 +318,40 @@ def main():
             metrics_log = metrics_log[:start_epoch]
         print(f"Resuming at epoch {start_epoch + 1} (global_step {global_step})")
 
-    print(f"{steps_per_epoch} steps/epoch, {warmup_steps} warmup steps, LR {args.lr} (warmup → constant)")
+    total_steps = args.epochs * steps_per_epoch
+    decay_steps = round(args.decay_epochs * steps_per_epoch) if args.schedule == "wsd" else 0
+    sched = {"constant": "constant",
+             "cosine": f"cosine to {args.min_lr} at step {total_steps}",
+             "wsd": f"constant, then cosine to {args.min_lr} from step {total_steps - decay_steps} "
+                    f"to {total_steps}"}[args.schedule]
+    print(f"{steps_per_epoch} steps/epoch, {warmup_steps} warmup steps, LR {args.lr} (warmup → {sched})")
+
+    stream = None
+    if args.max_steps_per_epoch:
+        # On resume, start a fresh shuffled pass after the passes already used.
+        stream = batch_stream(train_loader, first_pass=start_epoch * steps_per_epoch // len(train_loader))
 
     model.train()
     for epoch in range(start_epoch + 1, args.epochs + 1):   # epochs are 1-indexed (1..N)
         t0 = time.time()
+        if distributed and stream is None:
+            train_loader.sampler.set_epoch(epoch)
         if torch.cuda.is_available():
             torch.cuda.reset_peak_memory_stats()
         run_ce, run_top1, gnorm_sum, gnorm_max = 0.0, 0.0, 0.0, 0.0
         t_log = time.time()
         lr = args.lr
-        for it, batch in enumerate(train_loader):
+        batches = train_loader if stream is None else (next(stream) for _ in range(steps_per_epoch))
+        for it, batch in enumerate(batches):
             if it >= steps_per_epoch:
                 break
-            lr = get_lr(global_step, warmup_steps, args.lr)
+            lr = get_lr(global_step, warmup_steps, args.lr, args.schedule, total_steps, args.min_lr, decay_steps)
             for g in optimizer.param_groups:
                 g["lr"] = lr
 
-            x = batch["input_seq"].to(device, non_blocking=True)
-            y = batch["target_seq"].to(device, non_blocking=True)
-            cid = batch["channel_id"].to(device, non_blocking=True)
-            sid = batch["session_id"].to(device, non_blocking=True)
-
+            batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
             with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=amp_dtype is not None):
-                logits = model(x, cid, session_ids=sid)
-                loss, m = model.loss_from_output(logits, y)
+                loss, m = step_loss(batch)
 
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -272,7 +369,7 @@ def main():
             # in-progress epoch from its start with the warmed weights (the
             # DataLoader can't resume mid-epoch); global_step is preserved so
             # the LR-warmup schedule continues seamlessly.
-            if args.checkpoint_every and global_step % args.checkpoint_every == 0:
+            if main_process and args.checkpoint_every and global_step % args.checkpoint_every == 0:
                 save_checkpoint(latest_path, model, optimizer, epoch - 1, global_step, best_val)
 
             if it % args.log_every == 0:
@@ -286,7 +383,11 @@ def main():
         t_train = time.time() - t0
         peak_gb = torch.cuda.max_memory_allocated() / 1e9 if torch.cuda.is_available() else 0.0
         # Validation = the held-out SESSIONS (unseen session × unseen time).
-        val = evaluate(model, val_loader, device, amp_dtype, args.max_val_batches)
+        val = evaluate(model, val_loader, device, amp_dtype, args.max_val_batches, distributed)
+        if distributed:
+            sums = torch.tensor([run_ce, run_top1], dtype=torch.float64, device=device)
+            dist.all_reduce(sums)
+            run_ce, run_top1 = (sums / world_size).tolist()
         train_ce = run_ce / max(1, steps_per_epoch)
         train_top1 = run_top1 / max(1, steps_per_epoch)
         gnorm_mean = gnorm_sum / max(1, steps_per_epoch)
@@ -314,19 +415,22 @@ def main():
             "s_per_step": t_train / max(1, steps_per_epoch),
             "peak_gpu_gb": peak_gb,
         })
-        (out / "metrics.json").write_text(json.dumps(metrics_log, indent=2))
-
-        save_checkpoint(latest_path, model, optimizer, epoch, global_step, best_val)
-
-        if val["val_ce"] < best_val:
+        new_best = val["val_ce"] < best_val
+        if new_best:
             best_val = val["val_ce"]
-            save_checkpoint(out / "best_model.pt", model, optimizer, epoch, global_step, best_val)
-            print(f"  new best val_ce {best_val:.4f}")
-
-        if args.snapshot_every and epoch % args.snapshot_every == 0:
-            save_checkpoint(out / f"snapshot_e{epoch}.pt", model, optimizer, epoch, global_step, best_val)
+        if main_process:
+            (out / "metrics.json").write_text(json.dumps(metrics_log, indent=2))
+            save_checkpoint(latest_path, model, optimizer, epoch, global_step, best_val)
+            if new_best:
+                save_checkpoint(out / "best_model.pt", model, optimizer, epoch, global_step, best_val)
+                print(f"  new best val_ce {best_val:.4f}")
+            if args.snapshot_every and epoch % args.snapshot_every == 0:
+                save_checkpoint(out / f"snapshot_e{epoch}.pt", model, optimizer, epoch, global_step, best_val)
 
     print(f"Done. best val_ce {best_val:.4f}")
+    if distributed:
+        dist.barrier()
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":
