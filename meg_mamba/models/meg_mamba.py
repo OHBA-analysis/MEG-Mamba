@@ -6,7 +6,7 @@ Two terms are added to the token embedding at the input:
 - a learned per-parcel **channel embedding**.
 - a **feature-derived session embedding** produced by a small MLP
   from precomputed per-(session,parcel) token features (unigram + bigram;
-  see compute_session_features.py).
+  see meg_mamba/features.py).
 
 Pipeline:
 
@@ -178,14 +178,17 @@ class MEGMamba(nn.Module):
 
         table: (n_sessions, n_parcels, sess_emb_feat_dim) float — indexed by
         (session_ids, channel_ids) in forward(). Stored as a non-persistent buffer
-        (kept out of the checkpoint; regenerate with compute_session_features.py).
+        (kept out of the checkpoint; built by ``python -m meg_mamba.prepare``).
         """
         dev = next(self.parameters()).device
         self.session_features = table.to(dev, dtype=torch.float32)
 
     @classmethod
-    def from_pretrained(cls, model_dir, allow_new=(), device=None, **overrides):
-        """Build from <model_dir>/model_config.json and load <model_dir>/weights.pt.
+    def from_pretrained(cls, model_dir, allow_new=(), device=None, checkpoint="weights.pt", **overrides):
+        """Build from <model_dir>/model_config.json and load <model_dir>/<checkpoint>.
+
+        ``checkpoint`` is ``weights.pt`` for a released model; for a training run
+        directory (runs/<model>/<run>/) pass e.g. ``snapshot_e3.pt``.
 
         Parameters introduced by a subclass (e.g. a conditioning adapter) are allowed
         only if their qualified name contains one of ``allow_new``; any other missing
@@ -194,9 +197,10 @@ class MEGMamba(nn.Module):
         loaded config dict is stashed on the model as ``.pretrained_config``.
         """
         cfg = json.load(open(os.path.join(model_dir, "model_config.json")))
+        cfg.pop("model", None)  # registry name, not an __init__ arg
         model = cls(**{**cfg, **overrides})
         state = torch.load(
-            os.path.join(model_dir, "weights.pt"), map_location="cpu", weights_only=True
+            os.path.join(model_dir, checkpoint), map_location="cpu", weights_only=True
         )
         sd = state["model"] if isinstance(state, dict) and "model" in state else state
         missing, unexpected = model.load_state_dict(sd, strict=False)
@@ -318,3 +322,44 @@ class MEGMamba(nn.Module):
         }
 
         return loss, metrics
+
+
+# ---- Registry hooks (meg_mamba.models) ---------------------------------------
+
+MODEL_CLASS = MEGMamba
+
+# The released recipe: 3 epochs, warmup 2000 steps → constant 1e-4, batch 512
+# channel-sequences of 1000 tokens (4 s).
+TRAIN_DEFAULTS = dict(seq_len=1000, batch_size=512, lr=1e-4, warmup_steps=2000, epochs=3)
+
+
+def add_args(p):
+    """Architecture arguments for train.py."""
+    g = p.add_argument_group("MEG-Mamba architecture")
+    g.add_argument("--d-model", type=int, default=256)
+    g.add_argument("--n-layers", type=int, default=4)
+    g.add_argument("--d-state", type=int, default=64)
+    g.add_argument("--headdim", type=int, default=64)
+    g.add_argument("--expand", type=int, default=2)
+    g.add_argument("--mimo-rank", type=int, default=4, help="kernel requires >= 4")
+    g.add_argument("--loss-start", type=int, default=50)
+    g.add_argument("--sess-emb-hidden-dim", type=int, default=128,
+                   help="hidden width of the session-embedding MLP (features -> session emb)")
+
+
+def model_kwargs(args, n_parcels, vocab_size, sess_emb_feat_dim):
+    """__init__ kwargs from the parsed arguments and the data dimensions."""
+    return dict(
+        n_parcels=n_parcels,
+        vocab_size=vocab_size,
+        d_model=args.d_model,
+        n_layers=args.n_layers,
+        d_state=args.d_state,
+        expand=args.expand,
+        headdim=args.headdim,
+        mimo_rank=args.mimo_rank,
+        is_outproj_norm=True,
+        loss_start=args.loss_start,
+        sess_emb_feat_dim=sess_emb_feat_dim,
+        sess_emb_hidden_dim=args.sess_emb_hidden_dim,
+    )

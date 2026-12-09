@@ -13,7 +13,7 @@ Preprint: [arXiv:2610.00746](https://arxiv.org/abs/2610.00746)
 - **Mamba-3 (complex-valued SSM).**
 - **Conditioning: channel embedding + feature-derived session embedding.** Two terms are added to the token embedding at the input: a learned per-parcel channel embedding and a session embedding produced by a small MLP from precomputed per-(session, parcel) token features (unigram + bigram-PCA).
 
-See [model](model/) for hyperparameters and pretrained model weights.
+See [weights/meg-mamba](weights/meg-mamba/) for hyperparameters and pretrained model weights.
 
 ## Setup
 
@@ -21,21 +21,20 @@ The core environment is `mamba3` (PyTorch 2.11/cu128, `mamba_ssm` @ `316ed60`):
 
 ```bash
 bash envs/install_mamba3.sh
+conda activate mamba3
+pip install -e .          # the meg_mamba package
 ```
 
 The script works on Linux x86_64 and ARM (aarch64, e.g. GH200 on Isambard-AI). Build on a GPU node. Options are listed at the top of [install_mamba3.sh](envs/install_mamba3.sh).
 
 ## Loading the model
 
-The released model is `model/weights.pt` plus its architecture in `model/model_config.json`:
+The released model is `weights/meg-mamba/weights.pt` plus its architecture in `weights/meg-mamba/model_config.json`:
 
 ```python
-import json, torch
-from model import MEGMamba
+from meg_mamba.models import load_model
 
-config = json.load(open("model/model_config.json"))
-model = MEGMamba(**config).eval()
-model.load_state_dict(torch.load("model/weights.pt", map_location="cpu", weights_only=True))
+model = load_model("weights/meg-mamba/weights.pt")
 ```
 
 `forward()` also needs a session-embedding feature table (a non-persistent buffer kept out of the checkpoint):
@@ -46,13 +45,13 @@ model.set_session_features(torch.tensor(feat[None], dtype=torch.float32))  # (1,
 
 ## Calculating session features
 
-For a session's tokens `(T, n_parcels)`, apply the released transform `data/session_feature_transform.npz`:
+For a session's tokens `(T, n_parcels)`, apply the released transform `weights/meg-mamba/session_feature_transform.npz`:
 
 ```python
 import numpy as np
-from compute_session_features import featurize_session
+from meg_mamba.features import featurize_session
 
-transform = np.load("data/session_feature_transform.npz")
+transform = np.load("weights/meg-mamba/session_feature_transform.npz")
 feat = featurize_session(tokens, transform)   # (n_parcels, 292) float32
 ```
 
@@ -60,31 +59,37 @@ Pass `feat` to `model.set_session_features(...)`.
 
 ## Tokenizer
 
-The model works on discrete tokens from the [EphysTokenizer](https://github.com/OHBA-analysis/EphysTokenizer) (causal variant): bundled in [tokenizer](tokenizer/).
+The model works on discrete tokens from the [EphysTokenizer](https://github.com/OHBA-analysis/EphysTokenizer) (causal variant): bundled in [weights/meg-mamba/tokenizer](weights/meg-mamba/tokenizer/).
 
 ## Data
 
-The model is trained on [Cam-CAN](https://cam-can.mrc-cbu.cam.ac.uk/dataset/) resting-state only: 621 sessions, 96.6 hours at 250 Hz (median 9.3 min/session; 559 train = 87.0 h / 62 held out = 9.6 h). The raw (MaxFiltered) MEG data was preprocessed, source reconstructed, and parcellated onto [Schaefer100](https://osl-dynamics.readthedocs.io/en/latest/parcellations/schaefer100.html) with [osl-dynamics](https://github.com/OHBA-analysis/osl-dynamics) (see [tutorial](https://osl-dynamics.readthedocs.io/en/latest/tutorials_build/0-2_meg_batch_processing.html)), then tokenized (see [tokenizer](tokenizer/)).
+The model is trained on [Cam-CAN](https://cam-can.mrc-cbu.cam.ac.uk/dataset/) resting-state only: 621 sessions, 96.6 hours at 250 Hz (median 9.3 min/session; 559 train = 87.0 h / 62 held out = 9.6 h). The raw (MaxFiltered) MEG data was preprocessed, source reconstructed, and parcellated onto [Schaefer100](https://osl-dynamics.readthedocs.io/en/latest/parcellations/schaefer100.html) with [osl-dynamics](https://github.com/OHBA-analysis/osl-dynamics) (see [tutorial](https://osl-dynamics.readthedocs.io/en/latest/tutorials_build/0-2_meg_batch_processing.html)), then tokenized (see [tokenizer](weights/meg-mamba/tokenizer/)).
 
-To reproduce this pipeline on your own recordings, follow [Preparing your own data](tokenizer/README.md#preparing-your-own-data).
+To reproduce this pipeline on your own recordings, follow [Preparing your own data](weights/meg-mamba/tokenizer/README.md#preparing-your-own-data).
 
-> [!NOTE]
->
-> **OHBA users.** To rebuild the manifest + session features from the corpus on BMRC (`fm_datasets/v1`):
-> 
-> ```bash
-> conda activate mamba3
-> 
-> # 1. Select camcan/rest from the v1 manifest.csv (the corpus also holds passive/smt
-> #    task sessions — excluded here) → data/manifest.pt (path + token length + index
-> #    per session), and freeze the held-out split → data/holdout_sessions.json
-> #    (62/621 sessions, seed 42).
-> python prepare_data.py
-> 
-> # 2. Precompute the per-(session, parcel) token features the session-embedding MLP
-> #    reads → data/session_features.npz.
-> python compute_session_features.py
-> ```
+## Training and generation
+
+Commands read two root directories from the environment:
+
+| Variable | What |
+|---|---|
+| `MEG_MAMBA_DATASETS` | dataset releases: `<release>/manifest.csv`, `<release>/<tokenization>/{model,tokenized}/` |
+| `MEG_MAMBA_PROJECT` | outputs: `inputs/<name>/`, `runs/<model>/<run>/`, `generated/<model>/<run>/<checkpoint>/` |
+
+```bash
+# 1. Inputs for a selection of a release: manifest, frozen held-out sessions, session features
+python -m meg_mamba.prepare --release v1 --tokenization etkn_causal --dataset camcan --task rest --name v1-camcan-rest
+
+# 2. Train (defaults are the released recipe); rerun the same command to resume
+python -m meg_mamba.train --model meg-mamba --inputs v1-camcan-rest --run v1-rest
+
+# 3. Generate rollouts for the held-out sessions
+python -m meg_mamba.generate --model meg-mamba --run v1-rest --checkpoint snapshot_e3.pt
+```
+
+Each run records its arguments, inputs and the repo branch/commit (`training_config.json`, `launches.jsonl`).
+
+On a Slurm cluster, `slurm/submit.sh <cluster> {prepare|train|generate} ...` sets the roots and resources from `slurm/<cluster>/env.sh` (Isambard-AI and Oxford BMRC are provided) and writes the job log next to the outputs. See the header of [submit.sh](slurm/submit.sh).
 
 ## Kernel constraints
 
@@ -108,17 +113,19 @@ Practical constraints for the Mamba-3 MIMO kernels (TileLang) on A100 (sm_80) an
 ## Project structure
 
 ```
-model.py                     # MEGMamba
-dataset.py                   # per-channel dataset + dataloaders
-prepare_data.py              # build data/manifest.pt + holdout_sessions.json
-compute_session_features.py  # build data/session_feature_transform.npz + feat table
-train.py                     # single-GPU training (bf16 AMP, warmup→constant LR, resume)
-generate.py                  # AR generation on held-out sessions
-model/                       # released model: weights.pt + model_config.json + metrics.json + training_config.json
-tokenizer/                   # bundled EphysTokenizer (causal)
-data/                        # session_feature_transform.npz
-slurm/                       # train.slurm, generate.slurm
-envs/                        # install_mamba3.sh (mamba3)
+meg_mamba/
+  models/meg_mamba.py      # MEGMamba (+ its arguments and training defaults)
+  models/__init__.py       # model registry, load_model()
+  prepare.py               # build inputs: manifest, held-out sessions, session features
+  features.py              # per-(session, parcel) token features; featurize_session()
+  data.py                  # per-channel dataset + dataloaders
+  train.py                 # single-GPU training (bf16 AMP, warmup→constant LR, resume)
+  generate.py              # AR generation on held-out sessions
+  peft.py                  # LoRA / freezing helpers for fine-tuning
+  paths.py                 # the dataset and project roots
+weights/meg-mamba/         # released model: weights.pt, configs, metrics, session-feature transform, tokenizer/
+slurm/                     # submit.sh + per-cluster settings (isambard/, bmrc/)
+envs/                      # install_mamba3.sh (mamba3)
 ```
 
 ## References
