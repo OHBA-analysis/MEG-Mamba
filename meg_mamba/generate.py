@@ -24,7 +24,6 @@ import numpy as np
 import torch
 
 from .data import load_inputs
-from .features import featurize_session
 from .models import MODELS, load_model
 from .paths import generated_dir, inputs_dir, run_dir, tokens_path
 from .utils import git_info
@@ -147,10 +146,6 @@ def main():
     p.add_argument("--top-k", type=int, default=0)
     p.add_argument("--top-p", type=float, default=1.0)
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--features-outside-window", action="store_true",
-                   help="compute each session's features from its tokens outside the rollout "
-                        "window (context + generated span), so the conditioning has not seen "
-                        "the real tokens the rollout is compared with")
     p.add_argument("--chunks", default=None,
                    help="comma list of session-batch indices to run (default: all). Each "
                         "batch keeps its index-based seed, so jobs that each run some "
@@ -186,7 +181,6 @@ def main():
     (out / cfg_name).write_text(json.dumps(
         {**vars(args), "run_dir": str(rdir), "inputs_dir": str(in_dir), "git": git_info()}, indent=2))
     total_len = args.n_context + args.n_generate
-    transform = np.load(in_dir / "session_feature_transform.npz") if args.features_outside_window else None
     eval_set = set(holdout_sessions)
     entries = [(int(e["index"]), e) for e in manifest["entries"] if int(e["index"]) in eval_set]
     print(f"Generating for {len(entries)} eval sessions "
@@ -207,11 +201,6 @@ def main():
                     continue
                 start = int(np.random.RandomState(args.seed + idx).randint(0, T - total_len + 1))
                 seg = np.asarray(h["tokens"][start:start + total_len], dtype=np.int64)  # (total_len, C)
-                if transform is not None:
-                    rest = [np.asarray(h["tokens"][:start], dtype=np.int64),
-                            np.asarray(h["tokens"][start + total_len:], dtype=np.int64)]
-                    feat = featurize_session([r for r in rest if len(r) > 1], transform)
-                    model.session_features[idx] = torch.from_numpy(feat).to(model.session_features)
             contexts.append(seg[:args.n_context].T)  # (C, n_ctx)
             reals.append(seg)  # (total_len, C)
             sess.append(idx)

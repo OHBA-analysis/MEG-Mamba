@@ -1,8 +1,6 @@
-"""Per-(session, parcel) features for the session embedding.
+"""Per-(session, parcel) token features for the session embedding.
 
-Two kinds (``prepare.py --features``):
-
-**tokens** (default). For each session s and parcel c, from the whole session, compute:
+For each session s and parcel c, from the whole session, compute:
   - unigram: normalised token-frequency histogram          (feature_bins,)
   - bigram : normalised token-transition matrix, flattened  (feature_bins**2,)
 
@@ -16,19 +14,13 @@ on the TRAIN sessions only (the held-out sessions do not contribute to the stats
 so there's no leakage), applied identically to everyone. The high-dim bigram block
 is then PCA-reduced (PCA also fit on train) to keep it compact.
 
-**psd**. For tokenizations whose tokens decode to an amplitude by a lookup
-(``token_values``, mu-law's bin centres): the log relative power spectrum of each
-parcel. The decoded signal is z-scored per parcel, its PSD estimated by Welch
-(2 s Hann windows, 50 % overlap, 0.5 Hz bins) and the log power at 1-45 Hz kept
-(89 values), then standardised per frequency with the TRAIN sessions' mean/std.
+``compute_session_features`` writes (called by ``prepare.py``):
 
-``compute_session_features`` / ``compute_psd_features`` write (called by ``prepare.py``):
-
-  session_features.npz           feat (n_sessions, n_parcels, F) float32 plus the transform
-                                 params; F = feature_bins + bigram_pca (tokens:
-                                 [unigram_std | bigram_pca]) or the number of frequencies (psd)
-  session_feature_transform.npz  the transform params only, so new sessions can be
-                                 featurised identically (``featurize_session``)
+  session_features.npz           feat (n_sessions, n_parcels, feature_bins + bigram_pca) float32
+                                 [unigram_std | bigram_pca], plus the transform params
+  session_feature_transform.npz  the transform params only (sqrt → standardise → PCA),
+                                 so new sessions can be featurised identically
+                                 (``featurize_session``)
 """
 
 from pathlib import Path
@@ -37,9 +29,6 @@ import h5py
 import numpy as np
 
 from .paths import tokens_path
-
-PSD_WINDOW_S = 2.0
-PSD_FMIN, PSD_FMAX = 1.0, 45.0
 
 
 def coarse_tokens(tokens, vocab, feature_bins):
@@ -50,137 +39,47 @@ def coarse_tokens(tokens, vocab, feature_bins):
     return tokens * feature_bins // vocab
 
 
-def _segments(tokens):
-    """``tokens`` as a list of (T, C) arrays: one array, or several pieces of a session."""
-    return list(tokens) if isinstance(tokens, (list, tuple)) else [tokens]
-
-
 def per_parcel_counts(tokens, vocab):
-    """tokens (T, C) int, or a list of such pieces -> unigram (C, vocab), bigram
-    (C, vocab*vocab) frequencies. Bigrams are counted within each piece."""
-    segments = _segments(tokens)
-    C = segments[0].shape[1]
+    """tokens (T, C) int -> unigram (C, vocab), bigram (C, vocab*vocab) frequencies."""
+    C = tokens.shape[1]
     uni = np.zeros((C, vocab), np.float64)
     bi = np.zeros((C, vocab * vocab), np.float64)
-    for seg in segments:
-        for c in range(C):
-            col = seg[:, c]
-            uni[c] += np.bincount(col, minlength=vocab)[:vocab]
-            pair = col[:-1].astype(np.int64) * vocab + col[1:].astype(np.int64)
-            bi[c] += np.bincount(pair, minlength=vocab * vocab)[:vocab * vocab]
+    for c in range(C):
+        col = tokens[:, c]
+        uni[c] = np.bincount(col, minlength=vocab)[:vocab]
+        pair = col[:-1].astype(np.int64) * vocab + col[1:].astype(np.int64)
+        bi[c] = np.bincount(pair, minlength=vocab * vocab)[:vocab * vocab]
     uni /= uni.sum(1, keepdims=True) + 1e-9
     bi /= bi.sum(1, keepdims=True) + 1e-9
     return uni, bi
 
 
-def psd_frequencies(sfreq):
-    """Frequencies (Hz) of the psd features."""
-    f = np.fft.rfftfreq(int(round(PSD_WINDOW_S * sfreq)), 1.0 / sfreq)
-    return f[(f >= PSD_FMIN) & (f <= PSD_FMAX)]
-
-
-def per_parcel_log_psd(tokens, token_values, sfreq):
-    """tokens (T, C) int, or a list of such pieces -> log relative PSD (C, n_freqs).
-
-    Each parcel's decoded signal is z-scored over all pieces; the Welch windows of every
-    piece are averaged. Pieces shorter than one window are skipped.
-    """
-    from scipy.signal import welch
-
-    token_values = np.asarray(token_values, np.float64)
-    nperseg = int(round(PSD_WINDOW_S * sfreq))
-    segments = [token_values[np.asarray(seg, np.int64)] for seg in _segments(tokens)]
-    segments = [x for x in segments if x.shape[0] >= nperseg]
-    if not segments:
-        raise ValueError(f"no piece has {nperseg} samples, the length of one PSD window")
-    x = np.concatenate(segments)
-    mu, sd = x.mean(0), x.std(0) + 1e-12
-    psd, n_windows = 0.0, 0
-    for seg in segments:
-        f, p = welch((seg - mu) / sd, fs=sfreq, nperseg=nperseg, noverlap=nperseg // 2, axis=0)
-        n = 1 + (seg.shape[0] - nperseg) // (nperseg - nperseg // 2)
-        psd, n_windows = psd + n * p, n_windows + n
-    keep = (f >= PSD_FMIN) & (f <= PSD_FMAX)
-    return np.log(psd[keep] / n_windows).T
-
-
 def featurize_session(tokens, transform):
-    """Apply the frozen feature transform to one session's tokens.
+    """Apply the frozen sqrt→standardize→PCA transform to one session's tokens.
 
     For zero-shot use of a released model on a new recording: turns a session's
     tokens into the per-parcel feature vectors the session-embedding MLP expects,
     using the released ``session_feature_transform.npz`` params.
 
-    tokens:    (T, n_parcels) int, or a list of such pieces of one session.
-    transform: the loaded ``session_feature_transform.npz``. Token features: ``vocab,
-               u_mu, u_sd, b_mu, b_sd, pca_components, pca_mean`` and optionally
-               ``feature_bins``, default ``vocab``. PSD features (``kind == "psd"``):
-               ``token_values, sfreq, p_mu, p_sd``.
-    Returns (n_parcels, F) float32 — wrap in ``[None]`` and pass to
-    ``model.set_session_features`` to condition generation on this single session.
+    tokens:    (T, n_parcels) int.
+    transform: the loaded ``session_feature_transform.npz`` (or any mapping with
+               ``vocab, u_mu, u_sd, b_mu, b_sd, pca_components, pca_mean`` and
+               optionally ``feature_bins``, default ``vocab``).
+    Returns (n_parcels, feature_bins + bigram_pca) float32 — wrap in ``[None]`` and pass
+    to ``model.set_session_features`` to condition generation on this single session.
     """
-    if "kind" in transform and str(transform["kind"]) == "psd":
-        log_psd = per_parcel_log_psd(tokens, transform["token_values"], float(transform["sfreq"]))
-        return ((log_psd - transform["p_mu"]) / transform["p_sd"]).astype(np.float32)
     vocab = int(transform["vocab"])
     nb = int(transform["feature_bins"]) if "feature_bins" in transform else vocab
-    uni, bi = per_parcel_counts([coarse_tokens(seg, vocab, nb) for seg in _segments(tokens)], nb)
+    uni, bi = per_parcel_counts(coarse_tokens(tokens, vocab, nb), nb)
     u = (np.sqrt(uni) - transform["u_mu"]) / transform["u_sd"]            # (C, nb)
     b = (np.sqrt(bi) - transform["b_mu"]) / transform["b_sd"]             # (C, nb^2)
     b_pca = (b - transform["pca_mean"]) @ transform["pca_components"].T   # (C, bigram_pca)
     return np.concatenate([u, b_pca], axis=-1).astype(np.float32)
 
 
-def compute_psd_features(manifest, holdout_sessions, output_dir, token_values):
-    """Build the psd feature table for every session in ``manifest`` and fit the transform.
-
-    ``token_values[i]`` is the amplitude token ``i`` decodes to. The standardisation is
-    fit on the non-held-out sessions only.
-    """
-    entries = manifest["entries"]
-    n_parcels = manifest["n_parcels"]
-    vocab = int(manifest["vocab_size"])
-    sfreq = float(manifest["sfreq"])
-    token_values = np.asarray(token_values, np.float64)
-    if token_values.shape != (vocab,):
-        raise ValueError(f"token_values has shape {token_values.shape}, expected ({vocab},)")
-    freqs = psd_frequencies(sfreq)
-    n_sessions = max(int(e["index"]) for e in entries) + 1
-
-    P = np.zeros((n_sessions, n_parcels, len(freqs)), np.float32)
-    present = []
-    for i, e in enumerate(entries):
-        s = int(e["index"])
-        with h5py.File(tokens_path(e), "r") as h:
-            seg = np.asarray(h["tokens"][:], dtype=np.int64)    # whole session
-        if seg.max() >= vocab:
-            raise ValueError(f"{e['session']}: token id {seg.max()} >= vocab_size {vocab}")
-        P[s] = per_parcel_log_psd(seg, token_values, sfreq)
-        present.append(s)
-        if (i + 1) % 50 == 0 or i + 1 == len(entries):
-            print(f"  features {i+1}/{len(entries)}", flush=True)
-
-    holdout = set(int(s) for s in holdout_sessions)
-    train_s = np.array([s for s in present if s not in holdout])
-    print(f"Fitting the standardisation on {len(train_s)} train sessions "
-          f"({len(holdout & set(present))} held out of stats).")
-    p_mu = P[train_s].reshape(-1, len(freqs)).mean(0)
-    p_sd = P[train_s].reshape(-1, len(freqs)).std(0) + 1e-6
-    feat = ((P - p_mu) / p_sd).astype(np.float32)
-
-    out = Path(output_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    transform = dict(kind="psd", vocab=vocab, n_parcels=n_parcels, sfreq=sfreq,
-                     token_values=token_values, freqs=freqs, p_mu=p_mu, p_sd=p_sd)
-    np.savez(out / "session_features.npz", feat=feat, train_sessions=train_s,
-             present=np.array(present), **transform)
-    np.savez(out / "session_feature_transform.npz", **transform)
-    print(f"feat {feat.shape} (log PSD, {freqs[0]:g}-{freqs[-1]:g} Hz) -> {out}")
-
-
 def compute_session_features(manifest, holdout_sessions, output_dir, bigram_pca=200,
                              feature_bins=None):
-    """Build the token feature table for every session in ``manifest`` and fit the transform.
+    """Build the feature table for every session in ``manifest`` and fit the transform.
 
     The standardisation and PCA are fit on the non-held-out sessions only.
     ``feature_bins`` (default: the vocab size) is the number of token groups counted.
