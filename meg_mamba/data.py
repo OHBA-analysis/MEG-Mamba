@@ -17,6 +17,15 @@ from torch.utils.data import DataLoader, Dataset, DistributedSampler, Subset
 from .paths import tokens_path
 
 
+def rollout_window(n_samples, length, index, seed=0):
+    """``(start, stop)`` of the ``length``-token window of session ``index`` used for
+    rollouts (``generate.py``), or None if the session is shorter than ``length``."""
+    if n_samples < length:
+        return None
+    start = int(np.random.RandomState(seed + index).randint(0, n_samples - length + 1))
+    return start, start + length
+
+
 def load_inputs(inputs_dir):
     """Load a directory built by ``prepare.py``.
 
@@ -36,7 +45,10 @@ class TokenizedMEGDataset(Dataset):
     ``window, channel = divmod(i, n_parcels)``.
     """
 
-    def __init__(self, entries, seq_len, *, token_store):
+    def __init__(self, entries, seq_len, *, token_store, only=None, exclude=None):
+        """``only`` / ``exclude``: optional ``{entry position: (start, stop)}``. A listed
+        entry's windows are taken from inside its span only (starting at ``start``), or
+        are dropped if they touch its span."""
         if seq_len < 2:
             raise ValueError(f"seq_len must be >= 2, got {seq_len}")
 
@@ -48,10 +60,14 @@ class TokenizedMEGDataset(Dataset):
         # Window starts over the whole recording (non-overlapping; stride =
         # seq_len). A window needs seq_len + 1 tokens (the extra one is the final
         # next-token target).
+        only, exclude = only or {}, exclude or {}
         self.windows = []
         for entry_idx, e in enumerate(entries):
-            max_start = e["n_samples"] - seq_len - 1
-            for start in range(0, max_start + 1, seq_len):
+            first, end = only.get(entry_idx, (0, e["n_samples"]))
+            cut = exclude.get(entry_idx)
+            for start in range(first, end - seq_len, seq_len):
+                if cut is not None and start < cut[1] and start + seq_len + 1 > cut[0]:
+                    continue
                 self.windows.append((entry_idx, start))
 
     def __len__(self):
@@ -100,12 +116,17 @@ def create_dataloaders(
     rank=0,
     world_size=1,
     seed=0,
+    holdout_window=None,
 ):
-    """Build train + held-out-session DataLoaders from a manifest.
+    """Build train + held-out DataLoaders from a manifest.
 
-    The split is by session. ``holdout_sessions`` are fully removed from
+    By default the split is by session: ``holdout_sessions`` are fully removed from
     training; both sets window their whole recordings. The validation set is
     the held-out sessions.
+
+    With ``holdout_window=(length, seed)`` the split is by time: every session is
+    trained on, except each held-out session's rollout window
+    (``rollout_window(n_samples, length, index, seed)``), which is the validation set.
 
     ``batch_size`` is the number of channel-sequences per step (= per-step kernel
     batch rows). With ``world_size > 1`` it is the global batch: each of the
@@ -132,14 +153,29 @@ def create_dataloaders(
     if not hold_entries:
         raise ValueError("holdout_sessions matched no sessions in the manifest.")
 
-    train_store = _preload_token_store(train_entries)
-    train_ds = TokenizedMEGDataset(train_entries, seq_len, token_store=train_store)
-    val_store = _preload_token_store(hold_entries)
-    val_ds = TokenizedMEGDataset(hold_entries, seq_len, token_store=val_store)
+    if holdout_window is None:
+        train_store = _preload_token_store(train_entries)
+        train_ds = TokenizedMEGDataset(train_entries, seq_len, token_store=train_store)
+        val_store = _preload_token_store(hold_entries)
+        val_ds = TokenizedMEGDataset(hold_entries, seq_len, token_store=val_store)
+        split = (f"Train: {len(train_entries)} sessions (full time) | "
+                 f"Val (held-out sessions): {len(hold_entries)}")
+    else:
+        length, window_seed = holdout_window
+        store = _preload_token_store(entries)
+        spans = {i: rollout_window(e["n_samples"], length, _idx(e), window_seed)
+                 for i, e in enumerate(entries) if _idx(e) in hold}
+        spans = {i: span for i, span in spans.items() if span is not None}
+        if not spans:
+            raise ValueError(f"no held-out session has {length} tokens.")
+        train_ds = TokenizedMEGDataset(entries, seq_len, token_store=store, exclude=spans)
+        val_ds = TokenizedMEGDataset(entries, seq_len, token_store=store,
+                                     only={i: spans.get(i, (0, 0)) for i in range(len(entries))})
+        split = (f"Train: {len(entries)} sessions, minus a {length}-token window of "
+                 f"{len(spans)} | Val: those windows")
 
     print(
-        f"Train: {len(train_entries)} sessions (full time) | "
-        f"Val (held-out sessions): {len(hold_entries)} | "
+        f"{split} | "
         f"{len(train_ds)} train / {len(val_ds)} val channel-sequences "
         f"(seq_len={seq_len}, batch={batch_size})"
     )

@@ -23,7 +23,7 @@ import h5py
 import numpy as np
 import torch
 
-from .data import load_inputs
+from .data import load_inputs, rollout_window
 from .models import MODELS, load_model
 from .paths import generated_dir, inputs_dir, run_dir, tokens_path
 from .utils import git_info
@@ -163,10 +163,19 @@ def main():
         )
 
     rdir = run_dir(args.model, args.run)
+    training_config = json.loads((rdir / "training_config.json").read_text())
     if args.inputs is None:
-        in_dir = Path(json.loads((rdir / "training_config.json").read_text())["inputs_dir"])
+        in_dir = Path(training_config["inputs_dir"])
     else:
         in_dir = inputs_dir(args.inputs)
+    total_len = args.n_context + args.n_generate
+    if training_config.get("holdout") == "windows" and (
+            total_len != training_config["holdout_window_len"]
+            or args.seed != training_config["holdout_window_seed"]):
+        raise SystemExit(
+            f"{rdir.name} held out {training_config['holdout_window_len']}-token windows placed "
+            f"with seed {training_config['holdout_window_seed']} and trained on the rest of each "
+            f"session: --n-context + --n-generate and --seed must match them.")
     manifest, holdout_sessions, features_path = load_inputs(in_dir)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -180,7 +189,6 @@ def main():
     cfg_name = "generate_config.json" if chunks is None else f"generate_config.chunks-{args.chunks.replace(',', '+')}.json"
     (out / cfg_name).write_text(json.dumps(
         {**vars(args), "run_dir": str(rdir), "inputs_dir": str(in_dir), "git": git_info()}, indent=2))
-    total_len = args.n_context + args.n_generate
     eval_set = set(holdout_sessions)
     entries = [(int(e["index"]), e) for e in manifest["entries"] if int(e["index"]) in eval_set]
     print(f"Generating for {len(entries)} eval sessions "
@@ -196,11 +204,11 @@ def main():
         for idx, e in chunk:
             with h5py.File(tokens_path(e), "r") as h:
                 T = h["tokens"].shape[0]
-                if T < total_len:
+                window = rollout_window(T, total_len, idx, args.seed)
+                if window is None:
                     print(f"  skip {e['session']} ({T} tokens < {total_len})")
                     continue
-                start = int(np.random.RandomState(args.seed + idx).randint(0, T - total_len + 1))
-                seg = np.asarray(h["tokens"][start:start + total_len], dtype=np.int64)  # (total_len, C)
+                seg = np.asarray(h["tokens"][window[0]:window[1]], dtype=np.int64)  # (total_len, C)
             contexts.append(seg[:args.n_context].T)  # (C, n_ctx)
             reals.append(seg)  # (total_len, C)
             sess.append(idx)

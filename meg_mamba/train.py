@@ -155,6 +155,14 @@ def parse_args():
     p.add_argument("--run", required=True,
                    help="run name; outputs go to $MEG_MAMBA_PROJECT/runs/<model>/<run> (or a path)")
     p.add_argument("--seq-len", type=int, default=1000)  # 4 s @ 250 Hz
+    p.add_argument("--holdout", choices=["sessions", "windows"], default="sessions",
+                   help="validation set: the held-out sessions, never trained on; or only each "
+                        "held-out session's rollout window (the rest of it is trained on)")
+    p.add_argument("--holdout-window-len", type=int, default=16000,
+                   help="--holdout windows: tokens per held-out window (generate.py's "
+                        "--n-context + --n-generate)")
+    p.add_argument("--holdout-window-seed", type=int, default=0,
+                   help="--holdout windows: generate.py's --seed, which places the windows")
 
     spec.add_args(p)
 
@@ -250,10 +258,20 @@ def main():
     n_parcels = manifest["n_parcels"]
     vocab_size = int(manifest["vocab_size"])
 
-    # Embedding-MLP feature table (per session, parcel) — zero-shot to held-out sessions.
-    cond_table = torch.tensor(np.load(features_path)["feat"], dtype=torch.float32)  # (n_sess, n_parcels, F)
-    sess_emb_feat_dim = int(cond_table.shape[-1])
-    print(f"Inputs: {in_dir} | features table {tuple(cond_table.shape)}")
+    n_sessions = max(int(e["index"]) for e in manifest["entries"]) + 1
+    session_embedding = getattr(args, "session_embedding", "features")
+    if session_embedding == "lookup" and args.holdout != "windows":
+        raise SystemExit("--session-embedding lookup needs --holdout windows: a held-out "
+                         "session's vector would never be trained.")
+
+    if session_embedding != "features":
+        cond_table, sess_emb_feat_dim = None, 0
+        print(f"Inputs: {in_dir} | session embedding: {session_embedding} ({n_sessions} sessions)")
+    else:
+        # Embedding-MLP feature table (per session, parcel) — zero-shot to held-out sessions.
+        cond_table = torch.tensor(np.load(features_path)["feat"], dtype=torch.float32)  # (n_sess, n_parcels, F)
+        sess_emb_feat_dim = int(cond_table.shape[-1])
+        print(f"Inputs: {in_dir} | features table {tuple(cond_table.shape)}")
 
     train_loader, val_loader = create_dataloaders(
         manifest, holdout_sessions,
@@ -263,12 +281,15 @@ def main():
         rank=rank,
         world_size=world_size,
         seed=args.seed,
+        holdout_window=((args.holdout_window_len, args.holdout_window_seed)
+                        if args.holdout == "windows" else None),
     )
 
     # Model
-    model_kwargs = spec.model_kwargs(args, n_parcels, vocab_size, sess_emb_feat_dim)
+    model_kwargs = spec.model_kwargs(args, n_parcels, vocab_size, sess_emb_feat_dim, n_sessions)
     model = spec.MODEL_CLASS(**model_kwargs).to(device)
-    model.set_session_features(cond_table)
+    if cond_table is not None:
+        model.set_session_features(cond_table)
     step_loss = BatchLoss(model)
     if distributed:
         # Every process installs the same session-feature table, so buffers aren't re-broadcast each step.
@@ -276,7 +297,7 @@ def main():
 
     n_params = sum(p.numel() for p in model.parameters())
     print(f"{args.model}: {n_params/1e6:.2f}M params, {len(holdout_sessions)} sessions "
-          f"held out (validation), sess_emb_feat_dim={sess_emb_feat_dim}, {world_size} GPU(s)")
+          f"held out ({args.holdout}; validation), sess_emb_feat_dim={sess_emb_feat_dim}, {world_size} GPU(s)")
 
     if main_process:
         (out / "model_config.json").write_text(json.dumps({"model": args.model, **model_kwargs}, indent=2))
