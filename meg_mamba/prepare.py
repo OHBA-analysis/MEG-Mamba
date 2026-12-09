@@ -21,6 +21,8 @@ Examples (MEG-Mamba, CamCAN rest from v1):
     python -m meg_mamba.prepare --release v1 --tokenization etkn_causal --dataset camcan --task rest
     python -m meg_mamba.prepare --release v1 --tokenization mulaw --dataset camcan --task rest \
         --feature-bins 64
+    python -m meg_mamba.prepare --release v1 --tokenization mulaw --dataset camcan --task rest \
+        --features psd --name v1-mulaw-camcan-rest-psd
 """
 
 import argparse
@@ -33,7 +35,7 @@ import h5py
 import numpy as np
 import torch
 
-from .features import compute_session_features
+from .features import compute_psd_features, compute_session_features
 from .paths import datasets_root, inputs_dir, tokens_path
 from .utils import git_info
 
@@ -62,6 +64,14 @@ def tokenizer_vocab_size(tokenization_dir):
     if "label_map" in vocab:
         return int(np.max(vocab["label_map"])) + 1
     return len(vocab["bins_average"])
+
+
+def tokenizer_token_values(tokenization_dir):
+    """Amplitude each token id decodes to (mu-law: the bin centres), or None if the
+    tokenizer has no such lookup."""
+    with open(Path(tokenization_dir) / "model" / "vocab.pkl", "rb") as f:
+        vocab = pickle.load(f)
+    return np.asarray(vocab["bins_average"], np.float64) if "bins_average" in vocab else None
 
 
 def _age(value):
@@ -132,6 +142,9 @@ def main():
     p.add_argument("--holdout-by", choices=["session", "subject"], default="session")
     p.add_argument("--holdout-frac", type=float, default=0.1)
     p.add_argument("--holdout-seed", type=int, default=42)
+    p.add_argument("--features", choices=["tokens", "psd"], default="tokens",
+                   help="session features: token unigram + bigram frequencies, or each parcel's "
+                        "log power spectrum (tokenizations that decode by a lookup, e.g. mulaw)")
     p.add_argument("--bigram-pca", type=int, default=200)
     p.add_argument("--feature-bins", type=int, default=None,
                    help="session features count token ids in this many contiguous groups "
@@ -175,8 +188,15 @@ def main():
          "n_total": len(entries), "sessions": held}, indent=2))
     print(f"  held out: {len(held)}/{len(entries)} sessions (by {args.holdout_by}, seed {args.holdout_seed})")
 
-    compute_session_features(manifest, held, out, bigram_pca=args.bigram_pca,
-                             feature_bins=args.feature_bins)
+    if args.features == "psd":
+        token_values = tokenizer_token_values(release_dir / args.tokenization)
+        if token_values is None:
+            raise SystemExit(f"--features psd needs a tokenization that decodes by a lookup; "
+                             f"{args.tokenization} has no bins_average in model/vocab.pkl")
+        compute_psd_features(manifest, held, out, token_values)
+    else:
+        compute_session_features(manifest, held, out, bigram_pca=args.bigram_pca,
+                                 feature_bins=args.feature_bins)
     (out / "prepare_config.json").write_text(json.dumps({**vars(args), "name": name, "git": git_info()}, indent=2))
     print(f"Done -> {out}")
 

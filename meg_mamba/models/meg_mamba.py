@@ -5,8 +5,8 @@ Each channel is modelled independently by a shared Mamba-3 backbone.
 Two terms are added to the token embedding at the input:
 - a learned per-parcel **channel embedding**.
 - a **feature-derived session embedding** produced by a small MLP
-  from precomputed per-(session,parcel) token features (unigram + bigram;
-  see meg_mamba/features.py).
+  from precomputed per-(session,parcel) features (token unigram + bigram
+  frequencies, or log power spectra; see meg_mamba/features.py).
 
 Pipeline:
 
