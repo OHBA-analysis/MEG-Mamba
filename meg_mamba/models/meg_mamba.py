@@ -126,17 +126,24 @@ def _scale_residual_exits(mamba_blocks, ffns):
     return scale
 
 
+# The Mamba-3 MIMO kernel returns NaN gradients once rows x (length / 8) x (expand x d_model)
+# x d_state of one call passes 2^31; SessionEncoder keeps each call under this.
+_MAX_KERNEL_ELEMENTS = 2**30
+
+
 class SessionEncoder(nn.Module):
     """Summary of a reference stretch of one channel's tokens.
 
     tokens (N, R) int → token embedding → Mamba-3 + FFN stack → final RMSNorm
     → mean over the positions after the first ``warmup`` → (N, d_model).
+    The rows are processed in groups small enough for the kernel.
     """
 
     def __init__(self, vocab_size, d_model, n_layers, d_state, expand, headdim, mimo_rank,
                  is_outproj_norm, warmup):
         super().__init__()
         self.warmup = warmup
+        self.elements_per_token = expand * d_model * d_state / 8
         self.token_emb = nn.Embedding(vocab_size, d_model)
         self.mamba_norms, self.mamba_blocks, self.ffn_norms, self.ffns = _mamba_stack(
             d_model, n_layers, d_state, expand, headdim, mimo_rank, is_outproj_norm)
@@ -148,6 +155,10 @@ class SessionEncoder(nn.Module):
     def forward(self, tokens):
         if tokens.shape[1] <= self.warmup:
             raise ValueError(f"reference length ({tokens.shape[1]}) must be > {self.warmup}")
+        rows = max(1, int(_MAX_KERNEL_ELEMENTS // (tokens.shape[1] * self.elements_per_token)))
+        return torch.cat([self._summary(t) for t in tokens.split(rows)])
+
+    def _summary(self, tokens):
         h = self.token_emb(tokens.long())
         h = _run_stack(h, self.mamba_norms, self.mamba_blocks, self.ffn_norms, self.ffns)
         return self.final_norm(h)[:, self.warmup:].mean(dim=1)
