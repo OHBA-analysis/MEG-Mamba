@@ -155,9 +155,15 @@ def parse_args():
     p.add_argument("--run", required=True,
                    help="run name; outputs go to $MEG_MAMBA_PROJECT/runs/<model>/<run> (or a path)")
     p.add_argument("--seq-len", type=int, default=1000)  # 4 s @ 250 Hz
-    p.add_argument("--holdout", choices=["sessions", "windows"], default="sessions",
+    p.add_argument("--holdout", choices=["sessions", "windows", "both"], default="sessions",
                    help="validation set: the held-out sessions, never trained on; or only each "
-                        "held-out session's rollout window (the rest of it is trained on)")
+                        "held-out session's rollout window (the rest of it is trained on). both: "
+                        "the held-out sessions are never trained on or validated (unseen), and "
+                        "--n-window-sessions other sessions each lose their rollout window, "
+                        "which is the validation set and what generate.py rolls out")
+    p.add_argument("--n-window-sessions", type=int, default=62,
+                   help="--holdout both: sessions whose rollout window is held out, drawn from "
+                        "the sessions not held out with --holdout-window-seed")
     p.add_argument("--holdout-window-len", type=int, default=16000,
                    help="--holdout windows: tokens per held-out window (generate.py's "
                         "--n-context + --n-generate)")
@@ -267,9 +273,19 @@ def main():
     vocab_size = int(manifest["vocab_size"])
 
     n_sessions = max(int(e["index"]) for e in manifest["entries"]) + 1
-    if session_embedding == "lookup" and args.holdout != "windows":
-        raise SystemExit("--session-embedding lookup needs --holdout windows: a held-out "
-                         "session's vector would never be trained.")
+    if session_embedding == "lookup" and args.holdout == "sessions":
+        raise SystemExit("--session-embedding lookup needs --holdout windows or both: a "
+                         "validation session's vector would never be trained.")
+    unseen_sessions = []
+    if args.holdout == "both":
+        unseen_sessions = sorted(int(s) for s in holdout_sessions)
+        rest = sorted({int(e["index"]) for e in manifest["entries"]} - set(unseen_sessions))
+        if args.n_window_sessions > len(rest):
+            raise SystemExit(f"--n-window-sessions {args.n_window_sessions} > {len(rest)} sessions")
+        rng = np.random.RandomState(args.holdout_window_seed)
+        holdout_sessions = sorted(int(s) for s in rng.choice(rest, args.n_window_sessions, replace=False))
+        args.window_sessions = holdout_sessions
+        args.unseen_sessions = unseen_sessions
 
     if session_embedding != "features":
         cond_table, sess_emb_feat_dim = None, 0
@@ -290,8 +306,9 @@ def main():
         world_size=world_size,
         seed=args.seed,
         holdout_window=((args.holdout_window_len, args.holdout_window_seed)
-                        if args.holdout == "windows" else None),
+                        if args.holdout in ("windows", "both") else None),
         ref_len=ref_len,
+        unseen_sessions=unseen_sessions,
     )
 
     # Model
@@ -306,7 +323,9 @@ def main():
 
     n_params = sum(p.numel() for p in model.parameters())
     print(f"{args.model}: {n_params/1e6:.2f}M params, {len(holdout_sessions)} sessions "
-          f"held out ({args.holdout}; validation), sess_emb_feat_dim={sess_emb_feat_dim}, {world_size} GPU(s)")
+          f"held out ({args.holdout}; validation)"
+          + (f", {len(unseen_sessions)} sessions unseen" if unseen_sessions else "")
+          + f", sess_emb_feat_dim={sess_emb_feat_dim}, {world_size} GPU(s)")
 
     if main_process:
         (out / "model_config.json").write_text(json.dumps({"model": args.model, **model_kwargs}, indent=2))

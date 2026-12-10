@@ -171,6 +171,7 @@ def create_dataloaders(
     seed=0,
     holdout_window=None,
     ref_len=0,
+    unseen_sessions=(),
 ):
     """Build train + held-out DataLoaders from a manifest.
 
@@ -181,6 +182,8 @@ def create_dataloaders(
     With ``holdout_window=(length, seed)`` the split is by time: every session is
     trained on, except each held-out session's rollout window
     (``rollout_window(n_samples, length, index, seed)``), which is the validation set.
+
+    ``unseen_sessions`` are dropped before the split: neither trained on nor validated.
 
     ``ref_len`` > 0 gives every example a ``session_ref`` reference stretch (see
     ``TokenizedMEGDataset``): at a new random position each time for training, fixed
@@ -205,6 +208,8 @@ def create_dataloaders(
     def _idx(e):
         return int(e["index"])
 
+    unseen = {int(s) for s in unseen_sessions}
+    entries = [e for e in entries if _idx(e) not in unseen]
     hold = {int(s) for s in holdout_sessions}
     train_entries = [e for e in entries if _idx(e) not in hold]
     hold_entries = [e for e in entries if _idx(e) in hold]

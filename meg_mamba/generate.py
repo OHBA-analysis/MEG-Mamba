@@ -7,6 +7,10 @@ session's channel + session ids (which index the feature table), then
 autoregressively generate ``n_generate`` more tokens per channel. Saves one
 ``*_gen.npz`` per session (``generated`` and ``real`` tokens, ``(T, n_parcels)``).
 
+A run trained with ``--holdout both`` is rolled out on its window sessions
+(``window_sessions`` in ``training_config.json``) instead: sessions it trained on
+outside their rollout windows. Its held-out sessions stay unseen.
+
 A model with a session encoder gets its session term from the rest of the recording:
 the tokens outside the window, cut into stretches of the training reference length
 (``--ref-tokens`` limits how many tokens it is given).
@@ -221,7 +225,7 @@ def main():
     else:
         in_dir = inputs_dir(args.inputs)
     total_len = args.n_context + args.n_generate
-    if training_config.get("holdout") == "windows" and (
+    if training_config.get("holdout") in ("windows", "both") and (
             total_len != training_config["holdout_window_len"]
             or args.seed != training_config["holdout_window_seed"]):
         raise SystemExit(
@@ -243,7 +247,7 @@ def main():
     cfg_name = "generate_config.json" if chunks is None else f"generate_config.chunks-{args.chunks.replace(',', '+')}.json"
     (out / cfg_name).write_text(json.dumps(
         {**vars(args), "run_dir": str(rdir), "inputs_dir": str(in_dir), "git": git_info()}, indent=2))
-    eval_set = set(holdout_sessions)
+    eval_set = set(training_config.get("window_sessions") or holdout_sessions)
     entries = [(int(e["index"]), e) for e in manifest["entries"] if int(e["index"]) in eval_set]
     print(f"Generating for {len(entries)} eval sessions "
           f"(n_context={args.n_context}, n_generate={args.n_generate}, "

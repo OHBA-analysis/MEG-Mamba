@@ -13,13 +13,18 @@ Two terms are added to the token embedding at the input:
   session and parcel and averages over time. ``session_embedding="none"`` leaves the
   term out.
 
+With ``session_film=True`` (lookup or features), the session MLP's hidden output also
+sets a per-layer FiLM: the normalised input of every Mamba-3 and FFN block is scaled
+by (1 + gamma) and shifted by beta, one (gamma, beta) per block. It starts at identity.
+
 Pipeline:
 
     tokens (N, L) int  +  channel_ids (N,)  +  session_ids (N,)
       → token_emb(x) + channel_emb[cid] + session_MLP(session_features[sid, cid])  (N, L, d_model)
         (lookup: session_MLP([session_table[sid], session_parcel_emb[cid]]);
          encoder: session_MLP(session_encoder(reference tokens (N, R))))
-      → [ Mamba-3 (MIMO) + SwiGLU FFN, RMSNorm, residual ] * N_layers  (N, L, d_model)
+      → [ Mamba-3 (MIMO) + SwiGLU FFN, RMSNorm (+ session FiLM), residual ] * N_layers
+                                                                          (N, L, d_model)
       → final RMSNorm → shared Linear head  (N, L, V)
 
 Shapes:
@@ -104,10 +109,17 @@ def _mamba_stack(d_model, n_layers, d_state, expand, headdim, mimo_rank, is_outp
     return mamba_norms, mamba_blocks, ffn_norms, ffns
 
 
-def _run_stack(h, mamba_norms, mamba_blocks, ffn_norms, ffns, inference_params=None):
-    for m_norm, mamba, f_norm, ffn in zip(mamba_norms, mamba_blocks, ffn_norms, ffns):
-        h = h + mamba(m_norm(h), inference_params=inference_params)
-        h = h + ffn(f_norm(h))
+def _film(x, film, i):
+    """x * (1 + gamma) + beta for block ``i``; ``film`` is (N, n_blocks, 2, d_model) or None."""
+    if film is None:
+        return x
+    return x * (1 + film[:, i, 0].unsqueeze(1)) + film[:, i, 1].unsqueeze(1)
+
+
+def _run_stack(h, mamba_norms, mamba_blocks, ffn_norms, ffns, inference_params=None, film=None):
+    for i, (m_norm, mamba, f_norm, ffn) in enumerate(zip(mamba_norms, mamba_blocks, ffn_norms, ffns)):
+        h = h + mamba(_film(m_norm(h), film, 2 * i), inference_params=inference_params)
+        h = h + ffn(_film(f_norm(h), film, 2 * i + 1))
     return h
 
 
@@ -187,6 +199,8 @@ class MEGMamba(nn.Module):
         enc_d_model=128,
         enc_n_layers=2,
         enc_headdim=32,
+        sess_table_init_std=None,
+        session_film=False,
     ):
         super().__init__()
         self.n_parcels = n_parcels
@@ -196,6 +210,11 @@ class MEGMamba(nn.Module):
         self.loss_start = loss_start
         self.sess_emb_feat_dim = sess_emb_feat_dim
         self.session_embedding = session_embedding
+        self.sess_table_init_std = sess_table_init_std
+        if sess_table_init_std is not None and session_embedding != "lookup":
+            raise ValueError("sess_table_init_std needs the lookup session embedding.")
+        if session_film and session_embedding not in ("lookup", "features"):
+            raise ValueError("session_film needs the lookup or features session embedding.")
 
         if session_embedding == "features":
             if not sess_emb_feat_dim:
@@ -206,7 +225,8 @@ class MEGMamba(nn.Module):
         elif session_embedding == "lookup":
             if not n_sessions:
                 raise ValueError("n_sessions must be > 0 for the lookup session embedding.")
-            # One learned vector per session and one per parcel (nn.Embedding's N(0, 1) init).
+            # One learned vector per session and one per parcel (nn.Embedding's N(0, 1) init,
+            # or N(0, sess_table_init_std^2) set in _init_weights).
             self.session_table = nn.Embedding(n_sessions, sess_emb_dim)
             self.session_parcel_emb = nn.Embedding(n_parcels, sess_emb_dim)
             mlp_in = 2 * sess_emb_dim
@@ -242,6 +262,14 @@ class MEGMamba(nn.Module):
         # Output head
         self.head = nn.Linear(d_model, vocab_size)
 
+        # (gamma, beta) for each Mamba-3 and FFN block, from the session MLP's hidden output
+        # (zeroed in _init_weights). Built without drawing from the global random state, so
+        # the other parameters start as they do without it.
+        self.session_film = None
+        if session_film:
+            with torch.random.fork_rng(devices=[]):
+                self.session_film = nn.Linear(sess_emb_hidden_dim, 2 * n_layers * 2 * d_model)
+
         self._init_weights()
 
     def _init_weights(self):
@@ -264,6 +292,15 @@ class MEGMamba(nn.Module):
             # Small head init so initial predictions are near-uniform (CE ≈ logV).
             self.head.weight.mul_(scale)
             self.head.bias.zero_()
+
+            # Last, so every other parameter starts as it does without these options.
+            if self.sess_table_init_std is not None:
+                nn.init.normal_(self.session_table.weight, mean=0.0, std=self.sess_table_init_std)
+                nn.init.normal_(self.session_parcel_emb.weight, mean=0.0,
+                                std=self.sess_table_init_std)
+            if self.session_film is not None:
+                nn.init.zeros_(self.session_film.weight)
+                nn.init.zeros_(self.session_film.bias)
 
     def set_session_features(self, table):
         """Install the per-(session, parcel) feature table for feature conditioning.
@@ -319,22 +356,29 @@ class MEGMamba(nn.Module):
             if term is None:
                 term = self.session_term(self.session_encoder(cond["session_ref"]))
             return h + term.unsqueeze(1)
+        h = h + self.sess_emb_mlp(self.session_mlp_input(channel_ids, session_ids)).unsqueeze(1)
+        return h
+
+    def session_mlp_input(self, channel_ids, session_ids):
+        """Input of the session MLP for the lookup and features session embeddings."""
         if self.session_embedding == "lookup":
-            feats = torch.cat(
+            return torch.cat(
                 [self.session_table(session_ids), self.session_parcel_emb(channel_ids)], dim=-1
             )  # (N, 2 * sess_emb_dim)
-        else:
-            if self.session_features.numel() == 0:
-                raise RuntimeError(
-                    "session feature table is empty — call set_session_features(table) "
-                    "after constructing/loading the model (it is a non-persistent "
-                    "buffer, so it is not restored from the checkpoint)."
-                )
-            feats = self.session_features[
-                session_ids, channel_ids
-            ]  # (N, sess_emb_feat_dim)
-        h = h + self.sess_emb_mlp(feats).unsqueeze(1)
-        return h
+        if self.session_features.numel() == 0:
+            raise RuntimeError(
+                "session feature table is empty — call set_session_features(table) "
+                "after constructing/loading the model (it is a non-persistent "
+                "buffer, so it is not restored from the checkpoint)."
+            )
+        return self.session_features[session_ids, channel_ids]  # (N, sess_emb_feat_dim)
+
+    def film(self, channel_ids, session_ids):
+        """Session FiLM (N, 2 * n_layers, 2, d_model) as (gamma, beta) per block, or None."""
+        if self.session_film is None:
+            return None
+        hidden = self.sess_emb_mlp[:4](self.session_mlp_input(channel_ids, session_ids))
+        return self.session_film(hidden).view(-1, 2 * self.n_layers, 2, self.d_model)
 
     def session_term(self, summary):
         """Session term (N, d_model) from session-encoder summaries (N, enc_d_model).
@@ -344,10 +388,13 @@ class MEGMamba(nn.Module):
         """
         return self.sess_emb_mlp(summary)
 
-    def backbone(self, h, inference_params=None):
-        """Mamba-3 (MIMO) + SwiGLU FFN stack, pre-norm residual → (N, L, d_model)."""
+    def backbone(self, h, inference_params=None, film=None):
+        """Mamba-3 (MIMO) + SwiGLU FFN stack, pre-norm residual → (N, L, d_model).
+
+        ``film``: session FiLM from ``film()``, or None.
+        """
         return _run_stack(h, self.mamba_norms, self.mamba_blocks, self.ffn_norms, self.ffns,
-                          inference_params=inference_params)
+                          inference_params=inference_params, film=film)
 
     def readout(self, h, **cond):
         """final RMSNorm → shared head → (N, L, V).
@@ -384,7 +431,8 @@ class MEGMamba(nn.Module):
             logits: (N, L, V) next-step token logits.
         """
         h = self.embed(tokens, channel_ids, session_ids, **cond)
-        h = self.backbone(h, inference_params=inference_params)
+        h = self.backbone(h, inference_params=inference_params,
+                          film=self.film(channel_ids, session_ids))
         return self.readout(h, **cond)
 
     def loss_from_output(self, logits, target_tokens):
@@ -472,6 +520,12 @@ def add_args(p):
                         "parcel; none: no session embedding")
     g.add_argument("--sess-emb-dim", type=int, default=64,
                    help="lookup: size of the learned per-session and per-parcel vectors")
+    g.add_argument("--sess-table-init-std", type=float, default=None,
+                   help="lookup: initial std of the per-session and per-parcel vectors "
+                        "(default: nn.Embedding's N(0, 1))")
+    g.add_argument("--session-film", action="store_true",
+                   help="lookup or features: the session MLP also sets a FiLM (scale and shift) "
+                        "of the normalised input of every Mamba-3 and FFN block")
     g.add_argument("--enc-d-model", type=int, default=128, help="encoder: width of the session encoder")
     g.add_argument("--enc-n-layers", type=int, default=2, help="encoder: layers of the session encoder")
     g.add_argument("--enc-headdim", type=int, default=32, help="encoder: head size of the session encoder")
@@ -481,6 +535,8 @@ def model_kwargs(args, n_parcels, vocab_size, sess_emb_feat_dim, n_sessions):
     """__init__ kwargs from the parsed arguments and the data dimensions."""
     if args.session_embedding == "lookup":
         session = dict(session_embedding="lookup", n_sessions=n_sessions, sess_emb_dim=args.sess_emb_dim)
+        if args.sess_table_init_std is not None:
+            session["sess_table_init_std"] = args.sess_table_init_std
     elif args.session_embedding == "encoder":
         session = dict(session_embedding="encoder", enc_d_model=args.enc_d_model,
                        enc_n_layers=args.enc_n_layers, enc_headdim=args.enc_headdim)
@@ -488,6 +544,8 @@ def model_kwargs(args, n_parcels, vocab_size, sess_emb_feat_dim, n_sessions):
         session = dict(session_embedding="none")
     else:
         session = dict(sess_emb_feat_dim=sess_emb_feat_dim)
+    if args.session_film:
+        session["session_film"] = True
     return dict(
         n_parcels=n_parcels,
         vocab_size=vocab_size,
