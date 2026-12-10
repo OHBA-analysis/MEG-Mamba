@@ -3,7 +3,9 @@
 Each example is **one channel's** token window: ``__getitem__`` returns
 ``input_seq`` / ``target_seq`` of shape ``(seq_len,)`` int64 (next-token targets
 are the input shifted by one), the integer ``channel_id``, and the integer
-``session_id`` (the session index, for the model's session embedding).
+``session_id`` (the session index, for the model's session embedding). With
+``ref_len``, also ``session_ref``: ``(ref_len,)`` uint8 tokens of the same session and
+channel from outside the window, for the session encoder.
 """
 
 import json
@@ -26,6 +28,20 @@ def rollout_window(n_samples, length, index, seed=0):
     return start, start + length
 
 
+def free_stretches(n_samples, length, blocked):
+    """Where a ``length``-token stretch of a ``n_samples``-token recording can start
+    without touching any ``(start, stop)`` span in ``blocked``.
+
+    Returns ``[(first_start, n_starts), ...]``, one item per gap that fits a stretch.
+    """
+    out, pos = [], 0
+    for a, b in sorted(blocked) + [(n_samples, n_samples)]:
+        if a - pos >= length:
+            out.append((pos, a - pos - length + 1))
+        pos = max(pos, b)
+    return out
+
+
 def load_inputs(inputs_dir):
     """Load a directory built by ``prepare.py``.
 
@@ -45,10 +61,17 @@ class TokenizedMEGDataset(Dataset):
     ``window, channel = divmod(i, n_parcels)``.
     """
 
-    def __init__(self, entries, seq_len, *, token_store, only=None, exclude=None):
+    def __init__(self, entries, seq_len, *, token_store, only=None, exclude=None,
+                 ref_len=0, ref_blocked=None, ref_random=True):
         """``only`` / ``exclude``: optional ``{entry position: (start, stop)}``. A listed
         entry's windows are taken from inside its span only (starting at ``start``), or
-        are dropped if they touch its span."""
+        are dropped if they touch its span.
+
+        ``ref_len`` > 0 adds a reference stretch to each example: ``ref_len`` tokens of
+        the same session and channel that touch neither the example's window nor the
+        entry's span in ``ref_blocked`` (``{entry position: (start, stop)}``). Its
+        position is drawn afresh at every access (``ref_random``) or fixed per example.
+        Windows of a recording too short for one are dropped."""
         if seq_len < 2:
             raise ValueError(f"seq_len must be >= 2, got {seq_len}")
 
@@ -56,6 +79,10 @@ class TokenizedMEGDataset(Dataset):
         self.n_parcels = token_store[0].shape[1]
         self.session_ids = [int(e["index"]) for e in entries]
         self.token_store = token_store
+        self.n_samples = [int(e["n_samples"]) for e in entries]
+        self.ref_len = ref_len
+        self.ref_blocked = ref_blocked or {}
+        self.ref_random = ref_random
 
         # Window starts over the whole recording (non-overlapping; stride =
         # seq_len). A window needs seq_len + 1 tokens (the extra one is the final
@@ -69,6 +96,29 @@ class TokenizedMEGDataset(Dataset):
                 if cut is not None and start < cut[1] and start + seq_len + 1 > cut[0]:
                     continue
                 self.windows.append((entry_idx, start))
+        if ref_len:
+            n_all = len(self.windows)
+            self.windows = [w for w in self.windows if self._ref_stretches(*w)]
+            if len(self.windows) < n_all:
+                print(f"  dropped {n_all - len(self.windows)} of {n_all} windows: no room for a "
+                      f"{ref_len}-token reference stretch")
+
+    def _ref_stretches(self, entry_idx, start):
+        blocked = [(start, start + self.seq_len + 1)]
+        if entry_idx in self.ref_blocked:
+            blocked.append(self.ref_blocked[entry_idx])
+        return free_stretches(self.n_samples[entry_idx], self.ref_len, blocked)
+
+    def _reference(self, idx, entry_idx, start, channel):
+        stretches = self._ref_stretches(entry_idx, start)
+        total = sum(n for _, n in stretches)
+        k = int(torch.randint(total, (1,))) if self.ref_random else (idx * 2654435761 + 12345) % total
+        for first, n in stretches:
+            if k < n:
+                break
+            k -= n
+        ref = self.token_store[entry_idx][first + k:first + k + self.ref_len, channel]
+        return torch.from_numpy(np.ascontiguousarray(ref))
 
     def __len__(self):
         return len(self.windows) * self.n_parcels
@@ -78,12 +128,15 @@ class TokenizedMEGDataset(Dataset):
         entry_idx, start = self.windows[window_idx]
         stop = start + self.seq_len + 1
         seq = _int64(self.token_store[entry_idx][start:stop, channel])
-        return {
+        item = {
             "input_seq": seq[:-1],
             "target_seq": seq[1:],
             "channel_id": channel,
             "session_id": self.session_ids[entry_idx],
         }
+        if self.ref_len:
+            item["session_ref"] = self._reference(idx, entry_idx, start, channel)
+        return item
 
 
 def _int64(tokens):
@@ -117,6 +170,7 @@ def create_dataloaders(
     world_size=1,
     seed=0,
     holdout_window=None,
+    ref_len=0,
 ):
     """Build train + held-out DataLoaders from a manifest.
 
@@ -127,6 +181,10 @@ def create_dataloaders(
     With ``holdout_window=(length, seed)`` the split is by time: every session is
     trained on, except each held-out session's rollout window
     (``rollout_window(n_samples, length, index, seed)``), which is the validation set.
+
+    ``ref_len`` > 0 gives every example a ``session_ref`` reference stretch (see
+    ``TokenizedMEGDataset``): at a new random position each time for training, fixed
+    for validation, and never touching a held-out window.
 
     ``batch_size`` is the number of channel-sequences per step (= per-step kernel
     batch rows). With ``world_size > 1`` it is the global batch: each of the
@@ -155,9 +213,10 @@ def create_dataloaders(
 
     if holdout_window is None:
         train_store = _preload_token_store(train_entries)
-        train_ds = TokenizedMEGDataset(train_entries, seq_len, token_store=train_store)
+        train_ds = TokenizedMEGDataset(train_entries, seq_len, token_store=train_store, ref_len=ref_len)
         val_store = _preload_token_store(hold_entries)
-        val_ds = TokenizedMEGDataset(hold_entries, seq_len, token_store=val_store)
+        val_ds = TokenizedMEGDataset(hold_entries, seq_len, token_store=val_store, ref_len=ref_len,
+                                     ref_random=False)
         split = (f"Train: {len(train_entries)} sessions (full time) | "
                  f"Val (held-out sessions): {len(hold_entries)}")
     else:
@@ -168,9 +227,11 @@ def create_dataloaders(
         spans = {i: span for i, span in spans.items() if span is not None}
         if not spans:
             raise ValueError(f"no held-out session has {length} tokens.")
-        train_ds = TokenizedMEGDataset(entries, seq_len, token_store=store, exclude=spans)
+        train_ds = TokenizedMEGDataset(entries, seq_len, token_store=store, exclude=spans,
+                                       ref_len=ref_len, ref_blocked=spans)
         val_ds = TokenizedMEGDataset(entries, seq_len, token_store=store,
-                                     only={i: spans.get(i, (0, 0)) for i in range(len(entries))})
+                                     only={i: spans.get(i, (0, 0)) for i in range(len(entries))},
+                                     ref_len=ref_len, ref_blocked=spans, ref_random=False)
         split = (f"Train: {len(entries)} sessions, minus a {length}-token window of "
                  f"{len(spans)} | Val: those windows")
 

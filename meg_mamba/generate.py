@@ -7,6 +7,10 @@ session's channel + session ids (which index the feature table), then
 autoregressively generate ``n_generate`` more tokens per channel. Saves one
 ``*_gen.npz`` per session (``generated`` and ``real`` tokens, ``(T, n_parcels)``).
 
+A model with a session encoder gets its session term from the rest of the recording:
+the tokens outside the window, cut into stretches of the training reference length
+(``--ref-tokens`` limits how many tokens it is given).
+
 Output: ``$MEG_MAMBA_PROJECT/generated/<model>/<run>/<checkpoint>/`` unless
 ``--output-dir`` is given.
 
@@ -23,7 +27,7 @@ import h5py
 import numpy as np
 import torch
 
-from .data import load_inputs, rollout_window
+from .data import free_stretches, load_inputs, rollout_window
 from .models import MODELS, load_model
 from .paths import generated_dir, inputs_dir, run_dir, tokens_path
 from .utils import git_info
@@ -62,6 +66,45 @@ def _sample(logits, temperature=1.0, top_k=0, top_p=1.0, generator=None):
     return torch.multinomial(probs, 1, generator=generator).squeeze(-1)
 
 
+def reference_pieces(n_samples, window, ref_len, max_tokens=0, min_len=64):
+    """``(start, stop)`` stretches of a recording for the session encoder: consecutive
+    ``ref_len``-token pieces of the parts outside ``window``, in time order, at most
+    ``max_tokens`` tokens in total (0 = no limit). If not even one fits (a short
+    recording, or ``max_tokens`` < ``ref_len``), one shorter piece: a multiple of 8
+    tokens, at least ``min_len``."""
+    pieces = [(first + k * ref_len, first + (k + 1) * ref_len)
+              for first, n_starts in free_stretches(n_samples, ref_len, [window])
+              for k in range((n_starts - 1) // ref_len + 1)]
+    if max_tokens:
+        pieces = pieces[:max_tokens // ref_len]
+    if pieces:
+        return pieces
+    first, n_starts = max(free_stretches(n_samples, min_len, [window]), key=lambda g: g[1],
+                          default=(0, 0))
+    length = min(n_starts + min_len - 1, max_tokens or ref_len, ref_len) // 8 * 8
+    if length < min_len:
+        raise ValueError(f"no {min_len}-token reference stretch outside the window "
+                         f"({n_samples} tokens, --ref-tokens {max_tokens})")
+    return [(first, first + length)]
+
+
+@torch.no_grad()
+def encode_session(model, tokens, pieces, piece_batch=4):
+    """Session term (C, d_model) of one recording for a model with a session encoder.
+
+    tokens: (T, C) int array; pieces: equal-length ``(start, stop)`` stretches. Each
+    channel's summary is averaged over the pieces.
+    """
+    device = next(model.parameters()).device
+    C = tokens.shape[1]
+    total = 0
+    for i in range(0, len(pieces), piece_batch):
+        ref = np.stack([tokens[a:b] for a, b in pieces[i:i + piece_batch]])  # (K, R, C)
+        ref = torch.from_numpy(ref).to(device).permute(0, 2, 1).reshape(-1, ref.shape[1])  # (K*C, R)
+        total = total + model.session_encoder(ref).reshape(len(pieces[i:i + piece_batch]), C, -1).sum(0)
+    return model.session_term(total / len(pieces))
+
+
 @torch.no_grad()
 def generate(
     model,
@@ -73,6 +116,7 @@ def generate(
     top_k=0,
     top_p=1.0,
     seed=0,
+    session_term=None,
 ):
     """Per-channel autoregressive rollout with O(1)-per-step state caching.
 
@@ -83,6 +127,8 @@ def generate(
         session_ids: (M,) int session index (indexes the feature table).
         temperature / top_k / top_p: sampling controls (defaults = plain
             multinomial at temperature 1.0).
+        session_term: (M, d_model) session term of each row, for a model with a
+            session encoder (``encode_session``).
 
     Returns:
         (M, n_ctx + n_generate) int tokens (context followed by generations).
@@ -96,6 +142,7 @@ def generate(
     M, n_ctx = context.shape
     session_ids = session_ids.to(device).long()
     gen = torch.Generator(device=device).manual_seed(seed)
+    cond = {} if session_term is None else {"session_term": session_term.to(device)}
 
     total_len = n_ctx + n_generate
     inference_params = InferenceParams(max_seqlen=total_len, max_batch_size=M)
@@ -107,6 +154,7 @@ def generate(
         channel_ids,
         inference_params=inference_params,
         session_ids=session_ids,
+        **cond,
     )  # (M, n_ctx, V)
     inference_params.seqlen_offset = n_ctx  # → step mode hereafter
 
@@ -117,7 +165,8 @@ def generate(
             next_tok.unsqueeze(1),
             channel_ids,
             inference_params=inference_params,
-            session_ids=session_ids
+            session_ids=session_ids,
+            **cond,
         )  # (M, 1, V)
         inference_params.seqlen_offset += 1
         next_tok = _sample(logits[:, 0], temperature, top_k, top_p, gen)
@@ -146,6 +195,9 @@ def main():
     p.add_argument("--top-k", type=int, default=0)
     p.add_argument("--top-p", type=float, default=1.0)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--ref-tokens", type=int, default=0,
+                   help="session-encoder models: give the encoder at most this many tokens of the "
+                        "recording outside the rollout window (0 = all of it)")
     p.add_argument("--chunks", default=None,
                    help="comma list of session-batch indices to run (default: all). Each "
                         "batch keeps its index-based seed, so jobs that each run some "
@@ -181,6 +233,8 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = load_model(rdir / args.checkpoint, device, session_features=features_path)
     C = model.n_parcels
+    encoder = getattr(model, "session_embedding", "features") == "encoder"
+    ref_len = training_config.get("ref_len", 0) if encoder else 0
 
     tag = Path(args.checkpoint).stem
     out = Path(args.output_dir) if args.output_dir else generated_dir(args.model, args.run, tag)
@@ -200,7 +254,7 @@ def main():
         if chunks is not None and chunk_idx not in chunks:
             continue
         chunk = entries[i:i + args.session_batch]
-        contexts, reals, sess, sids = [], [], [], []
+        contexts, reals, sess, sids, terms, n_ref = [], [], [], [], [], []
         for idx, e in chunk:
             with h5py.File(tokens_path(e), "r") as h:
                 T = h["tokens"].shape[0]
@@ -209,6 +263,10 @@ def main():
                     print(f"  skip {e['session']} ({T} tokens < {total_len})")
                     continue
                 seg = np.asarray(h["tokens"][window[0]:window[1]], dtype=np.int64)  # (total_len, C)
+                if encoder:
+                    pieces = reference_pieces(T, window, ref_len, args.ref_tokens)
+                    terms.append(encode_session(model, h["tokens"][:], pieces))
+                    n_ref.append(sum(b - a for a, b in pieces))
             contexts.append(seg[:args.n_context].T)  # (C, n_ctx)
             reals.append(seg)  # (total_len, C)
             sess.append(idx)
@@ -231,6 +289,7 @@ def main():
             top_k=args.top_k,
             top_p=args.top_p,
             seed=args.seed + chunk_idx,  # independent sampling stream per chunk
+            session_term=torch.cat(terms) if encoder else None,  # (B*C, d_model)
         )
         gen = gen.cpu().numpy().reshape(B, C, total_len)  # (B, C, total_len)
 
@@ -242,9 +301,11 @@ def main():
                 real=reals[j].astype(np.int32),  # (total_len, C)
                 session_id=sid, n_context=args.n_context,
                 sfreq=manifest.get("sfreq", 250),
+                **({"n_reference": n_ref[j]} if encoder else {}),
             )
             n_done += 1
-        print(f"  [{n_done}/{len(entries)}] {sids[0]}…{sids[-1]}")
+        print(f"  [{n_done}/{len(entries)}] {sids[0]}…{sids[-1]}"
+              + (f" (reference tokens {min(n_ref)}–{max(n_ref)})" if encoder else ""))
 
     print(f"Done — {n_done} eval sessions → {out}")
 

@@ -164,6 +164,10 @@ def parse_args():
     p.add_argument("--holdout-window-seed", type=int, default=0,
                    help="--holdout windows: generate.py's --seed, which places the windows")
 
+    p.add_argument("--ref-len", type=int, default=15000,
+                   help="--session-embedding encoder: tokens of the reference stretch the session "
+                        "encoder reads for each example (60 s @ 250 Hz)")
+
     spec.add_args(p)
 
     # Optimizer
@@ -248,6 +252,10 @@ def main():
             f"--seq-len ({args.seq_len}) must be a multiple of 8 for the "
             f"Mamba-3 MIMO kernel (chunk_size=8)."
         )
+    session_embedding = getattr(args, "session_embedding", "features")
+    ref_len = args.ref_len if session_embedding == "encoder" else 0
+    if ref_len % 8 != 0:
+        raise SystemExit(f"--ref-len ({ref_len}) must be a multiple of 8 (Mamba-3 MIMO kernel).")
 
     # Data: train on the non-held-out sessions (full time); the held-out
     # sessions are the validation set (zero-shot, via feature conditioning).
@@ -259,14 +267,14 @@ def main():
     vocab_size = int(manifest["vocab_size"])
 
     n_sessions = max(int(e["index"]) for e in manifest["entries"]) + 1
-    session_embedding = getattr(args, "session_embedding", "features")
     if session_embedding == "lookup" and args.holdout != "windows":
         raise SystemExit("--session-embedding lookup needs --holdout windows: a held-out "
                          "session's vector would never be trained.")
 
     if session_embedding != "features":
         cond_table, sess_emb_feat_dim = None, 0
-        print(f"Inputs: {in_dir} | session embedding: {session_embedding} ({n_sessions} sessions)")
+        print(f"Inputs: {in_dir} | session embedding: {session_embedding} ({n_sessions} sessions"
+              + (f", {ref_len}-token reference stretches)" if ref_len else ")"))
     else:
         # Embedding-MLP feature table (per session, parcel) — zero-shot to held-out sessions.
         cond_table = torch.tensor(np.load(features_path)["feat"], dtype=torch.float32)  # (n_sess, n_parcels, F)
@@ -283,6 +291,7 @@ def main():
         seed=args.seed,
         holdout_window=((args.holdout_window_len, args.holdout_window_seed)
                         if args.holdout == "windows" else None),
+        ref_len=ref_len,
     )
 
     # Model
