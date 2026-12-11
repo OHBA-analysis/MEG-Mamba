@@ -187,7 +187,7 @@ meg_mamba/
   data.py                  # token files, the session split, data loaders
   train.py                 # training on one or several GPUs
   distill.py               # train the session encoder of a trained model
-  generate.py              # rollouts: window sessions, or unseen sessions via the session encoder
+  generate.py              # rollouts: validation windows, or unseen sessions via the session encoder
   peft.py                  # LoRA / freezing helpers for fine-tuning
 envs/                      # install_mamba3.sh + mamba3_requirements.txt (mamba3)
 ```
