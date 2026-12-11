@@ -1,22 +1,21 @@
 """Generate token rollouts.
 
-For each session we take its rollout window (``data.rollout_window``, held out of
-training), condition on the first ``--n-context`` real tokens of that window, then
+For each session we take its rollout window (``data.rollout_window``), condition on the first ``--n-context`` real tokens of that window, then
 generate the rest of the window autoregressively, one channel at a time. Saves one
 ``<session>_gen.npz`` per session with the ``generated`` and ``real`` tokens,
 ``(window_len, n_parcels)``; ``generated`` starts with the context.
 
-By default the model is rolled out on its window sessions: sessions it trained on
-outside their rollout windows, with their learned session embedding. With ``--unseen``
-it is rolled out on the sessions it never trained on. Their session embedding comes from
-the session encoder (``distill.py``), which is given the rest of the recording: the
+By default the model is rolled out on its validation sessions: sessions it trained on
+outside their rollout windows, with their learned session embedding. With ``--test``
+it is rolled out on the test sessions, which it never trained on. Their session
+embedding comes from the session encoder (``distill.py``), which is given the rest of the recording: the
 tokens outside the window, cut into stretches of the reference length it was trained
 with.
 
 Example:
 
-    python -m meg_mamba.generate --run runs/meg-mamba --out rollouts/window
-    python -m meg_mamba.generate --run runs/meg-mamba --unseen --out rollouts/unseen
+    python -m meg_mamba.generate --run runs/meg-mamba --out rollouts/validation
+    python -m meg_mamba.generate --run runs/meg-mamba --test --out rollouts/test
 """
 
 import argparse
@@ -118,8 +117,8 @@ def main():
                    help="checkpoint file in the run directory, e.g. snapshot_e1.pt")
     p.add_argument("--out", required=True, help="directory to write the rollouts to")
     p.add_argument("--data", default=None, help="directory of token files (default: the run's)")
-    p.add_argument("--unseen", action="store_true",
-                   help="roll out the unseen sessions instead of the window sessions, with "
+    p.add_argument("--test", action="store_true",
+                   help="roll out the test sessions instead of the validation sessions, with "
                         "session embeddings from the session encoder")
     p.add_argument("--n-context", type=int, default=1000,
                    help="real tokens at the start of each rollout window (4 s at 250 Hz); the rest "
@@ -146,9 +145,9 @@ def main():
     device = torch.device("cuda")
     model = load_model(run / args.checkpoint, device)
     C = model.n_parcels
-    if args.unseen:
+    if args.test:
         if not (run / "session_encoder.pt").exists():
-            raise SystemExit(f"--unseen needs the session encoder: run distill.py on {run} first.")
+            raise SystemExit(f"--test needs the session encoder: run distill.py on {run} first.")
         encoder_config = json.loads((run / "session_encoder_config.json").read_text())
         if encoder_config["checkpoint"] != args.checkpoint:
             raise SystemExit(f"the session encoder was trained for {encoder_config['checkpoint']}, "
@@ -157,7 +156,7 @@ def main():
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    names = config["unseen" if args.unseen else "window"]
+    names = config["test" if args.test else "validation"]
     chunks = None if args.chunks is None else {int(c) for c in args.chunks.split(",")}
     print(f"Generating for {len(names)} sessions (n_context={args.n_context}, "
           f"n_generate={n_generate}, session_batch={args.session_batch})")
@@ -174,7 +173,7 @@ def main():
                 print(f"  skip {name} ({len(tokens)} tokens < {window_len})")
                 continue
             seg = np.asarray(tokens[window[0]:window[1]], dtype=np.int64)  # (window_len, C)
-            if args.unseen:
+            if args.test:
                 pieces = reference_pieces(len(tokens), window, encoder_config["ref_len"])
                 embeddings.append(encode_session(encoder, tokens, pieces))
                 n_ref.append(sum(b - a for a, b in pieces))
@@ -191,7 +190,7 @@ def main():
             torch.arange(C).repeat(B),
             n_generate,
             session_ids=torch.tensor([index[name] for name in done]).repeat_interleave(C),
-            session_embedding=torch.cat(embeddings) if args.unseen else None,  # (B*C, d_model)
+            session_embedding=torch.cat(embeddings) if args.test else None,  # (B*C, d_model)
             seed=args.seed + chunk_idx,
         )
         gen = gen.cpu().numpy().reshape(B, C, window_len)
@@ -202,11 +201,11 @@ def main():
                 generated=gen[j].T.astype(np.uint8),  # (window_len, C)
                 real=reals[j].astype(np.uint8),
                 session=name, n_context=args.n_context,
-                **({"n_reference": n_ref[j]} if args.unseen else {}),
+                **({"n_reference": n_ref[j]} if args.test else {}),
             )
         n_done += B
         print(f"  [{n_done}/{len(names)}] {done[0]}…{done[-1]}"
-              + (f" (reference tokens {min(n_ref)}–{max(n_ref)})" if args.unseen else ""))
+              + (f" (reference tokens {min(n_ref)}–{max(n_ref)})" if args.test else ""))
 
     print(f"Done — {n_done} sessions → {out}")
 

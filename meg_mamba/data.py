@@ -7,9 +7,9 @@ names.
 
 The split names two groups of sessions:
 
-- ``unseen``: never trained on or validated.
-- ``window``: trained on, except one rollout window each (``rollout_window``). Those
-  windows are the validation set and what ``generate.py`` rolls out.
+- ``test``: never trained on or validated.
+- ``validation``: trained on, except one window each (``rollout_window``). Those
+  windows are the validation set.
 
 Every other session is trained on in full.
 
@@ -56,22 +56,24 @@ def load_tokens(data_dir, names):
 
 
 def draw_split(names, seed=0, frac=0.1):
-    """A random split: ``frac`` of the sessions unseen and as many window sessions."""
+    """A random split: ``frac`` of the sessions for testing and as many for validation."""
     n = max(1, round(frac * len(names)))
     order = np.random.RandomState(seed).permutation(len(names))
-    return {"unseen": sorted(names[i] for i in order[:n]),
-            "window": sorted(names[i] for i in order[n:2 * n])}
+    return {"test": sorted(names[i] for i in order[:n]),
+            "validation": sorted(names[i] for i in order[n:2 * n])}
 
 
 def load_split(path, names):
-    """Read a split file: JSON with the lists ``unseen`` and ``window`` of session names."""
+    """Read a split file: JSON with the lists ``test`` and ``validation`` of session names."""
     split = json.loads(Path(path).read_text())
-    split = {"unseen": sorted(split["unseen"]), "window": sorted(split["window"])}
-    missing = sorted(set(split["unseen"] + split["window"]) - set(names))
+    if set(split) != {"test", "validation"}:
+        raise SystemExit(f"{path}: expected the lists 'test' and 'validation', found {sorted(split)}")
+    split = {"test": sorted(split["test"]), "validation": sorted(split["validation"])}
+    missing = sorted(set(split["test"] + split["validation"]) - set(names))
     if missing:
         raise SystemExit(f"{path}: sessions not in the data directory: {missing[:5]}")
-    if set(split["unseen"]) & set(split["window"]):
-        raise SystemExit(f"{path}: a session is in both unseen and window")
+    if set(split["test"]) & set(split["validation"]):
+        raise SystemExit(f"{path}: a session is in both test and validation")
     return split
 
 
@@ -148,8 +150,8 @@ def create_dataloaders(tokens, session_ids, spans, batch_size, seq_len, rank=0, 
     """Train and validation DataLoaders.
 
     ``tokens`` / ``session_ids``: the sessions that are trained on. ``spans``:
-    ``{position in the list: (start, stop)}``, the rollout window of each window
-    session: left out of training, and the validation set.
+    ``{position in the list: (start, stop)}``, the validation window of each
+    validation session: left out of training, and the validation set.
 
     ``batch_size`` is the number of channel-sequences per step. With ``world_size > 1``
     it is the global batch: each of the ``world_size`` processes gets
@@ -162,7 +164,7 @@ def create_dataloaders(tokens, session_ids, spans, batch_size, seq_len, rank=0, 
     train_ds = TokenDataset(tokens, session_ids, seq_len, exclude=spans)
     val_ds = TokenDataset(tokens, session_ids, seq_len,
                           only={i: spans.get(i, (0, 0)) for i in range(len(tokens))})
-    print(f"Train: {len(tokens)} sessions, minus the rollout window of {len(spans)} | Val: those "
+    print(f"Train: {len(tokens)} sessions, minus the validation window of {len(spans)} | Val: those "
           f"windows | {len(train_ds)} train / {len(val_ds)} val channel-sequences "
           f"(seq_len={seq_len}, batch={batch_size})")
 

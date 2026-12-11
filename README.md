@@ -79,12 +79,9 @@ Build on a GPU node. The script works on Linux x86_64 and ARM (aarch64, e.g. GH2
 The model works on mu-law tokens. The tokenizer is fixed (nothing is trained): each channel is z-scored over the recording, mu-law companded (mu = 15) over ±5 standard deviations and binned into 256 tokens.
 
 ```python
-import numpy as np
 from meg_mamba import tokenize, detokenize
 
 tokens = tokenize(data)                 # (n_samples, n_parcels) float → uint8
-np.save("tokens/sub-01.npy", tokens)
-
 data = detokenize(tokens)               # tokens → float, in standard deviations
 ```
 
@@ -92,33 +89,37 @@ data = detokenize(tokens)               # tokens → float, in standard deviatio
 
 ### Format
 
-A folder with one token file per session. Each file holds an array of shape `(n_samples, n_parcels)`, saved as either:
+A folder with one file per session, `<session>.h5`, holding the session's tokens in a dataset called `tokens` of shape `(n_samples, n_parcels)`:
 
-- `<session>.npy`, or
-- `<session>.h5`, with the array in a dataset called `tokens`.
+```python
+import h5py
+
+with h5py.File("tokens/sub-01.h5", "w") as f:
+    f.create_dataset("tokens", data=tokens)
+```
 
 Every session must have the same parcels in the same order.
 
-### Held-out data
+### Train, validation and test
 
 Two parts of the data are held out of training:
 
-| Held out | How much | Used to test |
+| Held out | How much | What it tests |
 |---|---|---|
-| **Unseen sessions**: whole sessions | 10% of the sessions | new sessions. The model has no learned session embedding for them, so it comes from the session encoder |
-| **Validation windows**: one 64 s stretch from each of some other sessions | another 10% of the sessions | sessions in the training data: the rest of each of these sessions is trained on, so the model has a learned session embedding for it |
+| **Test sessions**: whole sessions | 10% of the sessions | new sessions. The model has no learned session embedding for them, so it comes from the session encoder |
+| **Validation windows**: one 64 s stretch from each of some other sessions | another 10% of the sessions | sessions in the training data. The rest of each of these sessions is trained on, so the model has a learned session embedding for it |
 
-All other data is trained on. The validation loss during training is computed on the validation windows, and rollouts are generated for the validation windows and for a 64 s stretch of each unseen session.
+All other data is trained on. The validation loss during training is computed on the validation windows, and rollouts are generated for the validation windows and for a 64 s stretch of each test session.
 
 The sessions are picked at random (`--seed`). To pick them yourself, pass `--split split.json`:
 
 ```json
-{"unseen": ["sub-01", "sub-02"], "window": ["sub-03", "sub-04"]}
+{"test": ["sub-01", "sub-02"], "validation": ["sub-03", "sub-04"]}
 ```
 
 ### Released model
 
-Trained on [Cam-CAN](https://cam-can.mrc-cbu.cam.ac.uk/dataset/) resting-state MEG: 621 sessions (one per subject), 96.6 hours at 250 Hz, of which 62 sessions are unseen and 62 have a validation window. The raw (MaxFiltered) data was preprocessed, source reconstructed and parcellated onto [Schaefer100](https://osl-dynamics.readthedocs.io/en/latest/parcellations/schaefer100.html) with [osl-dynamics](https://github.com/OHBA-analysis/osl-dynamics) (see [tutorial](https://osl-dynamics.readthedocs.io/en/latest/tutorials_build/0-2_meg_batch_processing.html)), then tokenized.
+Trained on [Cam-CAN](https://cam-can.mrc-cbu.cam.ac.uk/dataset/) resting-state MEG: 621 sessions (one per subject), 96.6 hours at 250 Hz, of which 62 are test sessions and 62 have a validation window. The raw (MaxFiltered) data was preprocessed, source reconstructed and parcellated onto [Schaefer100](https://osl-dynamics.readthedocs.io/en/latest/parcellations/schaefer100.html) with [osl-dynamics](https://github.com/OHBA-analysis/osl-dynamics) (see [tutorial](https://osl-dynamics.readthedocs.io/en/latest/tutorials_build/0-2_meg_batch_processing.html)), then tokenized.
 
 ## Training and generation
 
@@ -129,9 +130,9 @@ python -m meg_mamba.train --data tokens/ --out runs/meg-mamba
 # 2. Train its session encoder
 python -m meg_mamba.distill --run runs/meg-mamba
 
-# 3. Generate rollouts: of the validation windows, and of the unseen sessions
-python -m meg_mamba.generate --run runs/meg-mamba --out rollouts/window
-python -m meg_mamba.generate --run runs/meg-mamba --unseen --out rollouts/unseen
+# 3. Generate rollouts: of the validation windows, and of the test sessions
+python -m meg_mamba.generate --run runs/meg-mamba --out rollouts/validation
+python -m meg_mamba.generate --run runs/meg-mamba --test --out rollouts/test
 ```
 
 Multi-GPU training on one node (`--batch-size` is the global batch, split evenly between the GPUs):
@@ -187,7 +188,7 @@ meg_mamba/
   data.py                  # token files, the session split, data loaders
   train.py                 # training on one or several GPUs
   distill.py               # train the session encoder of a trained model
-  generate.py              # rollouts: validation windows, or unseen sessions via the session encoder
+  generate.py              # rollouts: validation windows, or test sessions via the session encoder
   peft.py                  # LoRA / freezing helpers for fine-tuning
 envs/                      # install_mamba3.sh + mamba3_requirements.txt (mamba3)
 ```

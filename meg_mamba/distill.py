@@ -5,12 +5,12 @@ trained on. The session encoder gives the session embedding of any session from
 ``--ref-len`` tokens of one of its parcels. Here it is trained to reproduce the model's
 learned embeddings (mean squared error). The model itself is not changed.
 
-The model's unseen sessions have no learned embedding and are not used. Its window
+The model's test sessions have no learned embedding and are not used. Its validation
 sessions are held out and validate the encoder.
 
 Writes to the run directory: ``session_encoder.pt``, ``session_encoder_config.json`` and
-``session_encoder_metrics.json``. ``generate.py --unseen`` then rolls the model out on
-its unseen sessions.
+``session_encoder_metrics.json``. ``generate.py --test`` then rolls the model out on
+its test sessions.
 
 Example:
 
@@ -116,12 +116,12 @@ def main():
     config = json.loads((run / "training_config.json").read_text())
     index = {name: i for i, name in enumerate(config["sessions"])}
 
-    # Sessions the model trained on: its window sessions validate, the rest train.
-    trained = [name for name in config["sessions"] if name not in set(config["unseen"])]
+    # Sessions the model trained on: its validation sessions validate, the rest train.
+    trained = [name for name in config["sessions"] if name not in set(config["test"])]
     tokens = load_tokens(config["data"], trained)
     session_ids = [index[name] for name in trained]
     spans = {i: rollout_window(len(tokens[i]), config["window_len"], index[name])
-             for i, name in enumerate(trained) if name in set(config["window"])}
+             for i, name in enumerate(trained) if name in set(config["validation"])}
     spans = {i: span for i, span in spans.items() if span is not None}
     val_pos = sorted(spans)
     train_pos = [i for i in range(len(trained)) if i not in spans]
@@ -136,7 +136,7 @@ def main():
     val_loader = DataLoader(subset(val_pos, ref_random=False), batch_size=args.batch_size)
     train_ids = torch.tensor([s for _, s, _ in train_ds.sessions], device=device)
     print(f"Model: {run} ({args.checkpoint}) | train on {len(train_ds.sessions)} sessions, validate "
-          f"on {len(val_pos)} | {len(config['unseen'])} sessions unseen | "
+          f"on {len(val_pos)} | {len(config['test'])} test sessions | "
           f"{args.ref_len}-token reference stretches")
 
     # Targets: the model's learned session embeddings. The encoder's offset is their mean

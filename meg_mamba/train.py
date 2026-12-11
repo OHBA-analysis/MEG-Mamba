@@ -6,10 +6,10 @@ stays constant, then follows a cosine to zero over the last epoch. One GPU with
 ``torchrun --nproc_per_node=N -m meg_mamba.train --`` (data parallel; ``--batch-size`` is
 the global batch, split evenly between the GPUs).
 
-The data is a directory of token files (``data.py``). Sessions in the split's ``unseen``
-list are never trained on or validated; each session in its ``window`` list loses one
-rollout window, and those windows are the validation set. Without ``--split`` a random
-split is drawn from ``--seed``.
+The data is a directory of token files (``data.py``). Sessions in the split's ``test``
+list are never trained on or validated; each session in its ``validation`` list loses
+one window, and those windows are the validation set. Without ``--split`` a random split
+is drawn from ``--seed``.
 
 Writes to ``--out``: ``model_config.json``, ``training_config.json`` (the arguments, the
 session names in index order and the split), ``metrics.json`` (one row per epoch),
@@ -129,10 +129,10 @@ def parse_args():
     p.add_argument("--data", required=True, help="directory of <session>.npy or <session>.h5 token files")
     p.add_argument("--out", required=True, help="run directory to write to")
     p.add_argument("--split", default=None,
-                   help="JSON file with the lists 'unseen' and 'window' of session names "
+                   help="JSON file with the lists 'test' and 'validation' of session names "
                         "(default: 10%% of the sessions each, drawn from --seed)")
     p.add_argument("--window-len", type=int, default=16000,
-                   help="tokens of the rollout window held out of each window session "
+                   help="tokens of the window held out of each validation session "
                         "(a 4 s prompt + 60 s at 250 Hz)")
     p.add_argument("--d-model", type=int, default=512)
     p.add_argument("--n-layers", type=int, default=4)
@@ -180,19 +180,19 @@ def main():
     names = list_sessions(args.data)
     index = {name: i for i, name in enumerate(names)}
     split = load_split(args.split, names) if args.split else draw_split(names, args.seed)
-    trained = [name for name in names if name not in set(split["unseen"])]
+    trained = [name for name in names if name not in set(split["test"])]
     tokens = load_tokens(args.data, trained)
     session_ids = [index[name] for name in trained]
     spans = {}
     for i, name in enumerate(trained):
-        if name in set(split["window"]):
+        if name in set(split["validation"]):
             span = rollout_window(len(tokens[i]), args.window_len, index[name])
             if span is None:
                 print(f"  {name}: shorter than --window-len, trained on in full")
             else:
                 spans[i] = span
     if not spans:
-        raise SystemExit(f"no window session has {args.window_len} tokens.")
+        raise SystemExit(f"no validation session has {args.window_len} tokens.")
 
     train_loader, val_loader = create_dataloaders(
         tokens, session_ids, spans, args.batch_size, args.seq_len,
@@ -206,12 +206,12 @@ def main():
         step_loss = DistributedDataParallel(step_loss, device_ids=[device.index], broadcast_buffers=False)
 
     n_params = sum(p.numel() for p in model.parameters())
-    print(f"MEG-Mamba: {n_params / 1e6:.2f}M params | {len(names)} sessions: {len(split['unseen'])} "
-          f"unseen, {len(spans)} with a validation window | {world_size} GPU(s)")
+    print(f"MEG-Mamba: {n_params / 1e6:.2f}M params | {len(names)} sessions: {len(split['test'])} "
+          f"test, {len(spans)} with a validation window | {world_size} GPU(s)")
 
     if main_process:
         (out / "model_config.json").write_text(json.dumps(model.config, indent=2))
-        record = {**vars(args), "sessions": names, "unseen": split["unseen"], "window": split["window"],
+        record = {**vars(args), "sessions": names, "test": split["test"], "validation": split["validation"],
                   "n_parameters": n_params, "world_size": world_size, "mamba_ssm": mamba_ssm.__version__}
         (out / "training_config.json").write_text(json.dumps(record, indent=2))
 
