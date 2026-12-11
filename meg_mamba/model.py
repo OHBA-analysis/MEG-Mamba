@@ -11,6 +11,7 @@ Two terms are added to the token embedding at the input:
 
 The lookup model is the one that is trained (``train.py``). The encoder model is
 distilled from it (``distill.py``) and works on sessions that were never trained on.
+``load_model`` loads either from a run directory.
 
 Pipeline:
 
@@ -28,7 +29,9 @@ Shapes:
 import json
 import math
 import os
+from pathlib import Path
 
+import mamba_ssm
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -184,6 +187,12 @@ class MEGMamba(nn.Module):
         enc_headdim=32,
     ):
         super().__init__()
+        self.config = dict(
+            n_parcels=n_parcels, vocab_size=vocab_size, d_model=d_model, n_layers=n_layers,
+            d_state=d_state, expand=expand, headdim=headdim, mimo_rank=mimo_rank,
+            is_outproj_norm=is_outproj_norm, loss_start=loss_start,
+            session_embedding=session_embedding, n_sessions=n_sessions,
+            enc_d_model=enc_d_model, enc_n_layers=enc_n_layers, enc_headdim=enc_headdim)
         self.n_parcels = n_parcels
         self.vocab_size = vocab_size
         self.d_model = d_model
@@ -239,11 +248,9 @@ class MEGMamba(nn.Module):
             self.head.bias.zero_()
 
     @classmethod
-    def from_pretrained(cls, model_dir, allow_new=(), device=None, checkpoint="weights.pt", **overrides):
-        """Build from <model_dir>/model_config.json and load <model_dir>/<checkpoint>.
-
-        ``checkpoint`` is ``weights.pt`` for a released model; for a training run
-        directory (runs/<model>/<run>/) pass e.g. ``snapshot_e3.pt``.
+    def from_pretrained(cls, model_dir, checkpoint, allow_new=(), device=None, **overrides):
+        """Build from <model_dir>/model_config.json and load <model_dir>/<checkpoint>
+        (e.g. ``snapshot_e3.pt`` of a training run directory).
 
         Parameters introduced by a subclass (e.g. a conditioning adapter) are allowed
         only if their qualified name contains one of ``allow_new``; any other missing
@@ -252,7 +259,6 @@ class MEGMamba(nn.Module):
         loaded config dict is stashed on the model as ``.pretrained_config``.
         """
         cfg = json.load(open(os.path.join(model_dir, "model_config.json")))
-        cfg.pop("model", None)  # registry name, not an __init__ arg
         model = cls(**{**cfg, **overrides})
         state = torch.load(
             os.path.join(model_dir, checkpoint), map_location="cpu", weights_only=True
@@ -387,41 +393,18 @@ class MEGMamba(nn.Module):
         return self.loss_from_output(logits, batch["target_seq"])
 
 
-# ---- Registry hooks (meg_mamba.models) ---------------------------------------
+def load_model(checkpoint, device="cpu"):
+    """Build a model from ``model_config.json`` next to ``checkpoint`` and load its weights.
 
-MODEL_CLASS = MEGMamba
-
-# The released recipe: 3 epochs, warmup 2000 steps → constant 1e-4 → cosine to zero over
-# the last epoch, batch 512 channel-sequences of 1000 tokens (4 s).
-TRAIN_DEFAULTS = dict(seq_len=1000, batch_size=512, lr=1e-4, warmup_steps=2000, epochs=3,
-                      schedule="wsd", decay_epochs=1.0)
-
-
-def add_args(p):
-    """Architecture arguments for train.py."""
-    g = p.add_argument_group("MEG-Mamba architecture")
-    g.add_argument("--d-model", type=int, default=512)
-    g.add_argument("--n-layers", type=int, default=4)
-    g.add_argument("--d-state", type=int, default=64)
-    g.add_argument("--headdim", type=int, default=64)
-    g.add_argument("--expand", type=int, default=2)
-    g.add_argument("--mimo-rank", type=int, default=4, help="kernel requires >= 4")
-    g.add_argument("--loss-start", type=int, default=50)
-
-
-def model_kwargs(args, n_parcels, vocab_size, n_sessions):
-    """__init__ kwargs of the lookup model from the parsed arguments and the data dimensions."""
-    return dict(
-        n_parcels=n_parcels,
-        vocab_size=vocab_size,
-        d_model=args.d_model,
-        n_layers=args.n_layers,
-        d_state=args.d_state,
-        expand=args.expand,
-        headdim=args.headdim,
-        mimo_rank=args.mimo_rank,
-        is_outproj_norm=True,
-        loss_start=args.loss_start,
-        session_embedding="lookup",
-        n_sessions=n_sessions,
-    )
+    ``checkpoint`` is a training checkpoint (``{"model": state_dict, ...}``) or a
+    bare state dict. Raises if ``training_config.json`` next to the checkpoint records
+    another mamba_ssm version.
+    """
+    checkpoint = Path(checkpoint)
+    training_config = checkpoint.parent / "training_config.json"
+    if training_config.exists():
+        trained_with = json.loads(training_config.read_text()).get("mamba_ssm")
+        if trained_with is not None and trained_with != mamba_ssm.__version__:
+            raise RuntimeError(f"{checkpoint} was trained with mamba_ssm {trained_with}, "
+                               f"but mamba_ssm {mamba_ssm.__version__} is installed")
+    return MEGMamba.from_pretrained(checkpoint.parent, checkpoint=checkpoint.name, device=device).eval()

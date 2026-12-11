@@ -1,100 +1,55 @@
 """Generate token rollouts.
 
-For each session we take the ``n_context + n_generate`` window of its recording that
-training held out (``rollout_window``), condition on the first ``n_context`` real tokens
-of that window, then autoregressively generate ``n_generate`` more tokens per channel.
-Saves one ``*_gen.npz`` per session (``generated`` and ``real`` tokens, ``(T, n_parcels)``).
+For each session we take its rollout window (``data.rollout_window``, held out of
+training), condition on the first ``--n-context`` real tokens of that window, then
+generate the rest of the window autoregressively, one channel at a time. Saves one
+``<session>_gen.npz`` per session with the ``generated`` and ``real`` tokens,
+``(window_len, n_parcels)``; ``generated`` starts with the context.
 
-A trained (lookup) model is rolled out on its window sessions (``window_sessions`` in
-``training_config.json``): sessions it trained on outside their rollout windows. A
-session-encoder model distilled from it (``distill.py``) is rolled out on the same
-sessions, or with ``--unseen`` on the sessions that were never trained on
-(``unseen_sessions``), into ``<checkpoint name>_unseen``.
-
-A session-encoder model gets its session term from the rest of the recording: the tokens
-outside the window, cut into stretches of the training reference length (``--ref-tokens``
-limits how many tokens it is given).
-
-Output: ``$MEG_MAMBA_PROJECT/generated/<model>/<run>/<checkpoint>/`` unless
-``--output-dir`` is given.
+A trained model is rolled out on its window sessions: sessions it trained on outside
+their rollout windows. A session-encoder model distilled from it (``distill.py``) is
+rolled out on the same sessions, or with ``--unseen`` on the sessions that were never
+trained on. It gets its session embedding from the rest of the recording: the tokens
+outside the window, cut into stretches of the reference length it was distilled with.
 
 Example:
 
-    python -m meg_mamba.generate --model meg-mamba --run mulaw --checkpoint snapshot_e3.pt
+    python -m meg_mamba.generate --run runs/meg-mamba --checkpoint snapshot_e3.pt --out rollouts/
 """
 
 import argparse
 import json
 from pathlib import Path
 
-import h5py
 import numpy as np
 import torch
+from mamba_ssm.utils.generation import InferenceParams
 
-from .data import free_stretches, load_inputs, rollout_window
-from .models import MODELS, load_model
-from .paths import generated_dir, inputs_dir, run_dir, tokens_path
-from .utils import git_info
-
-
-def _safe_name(sid):
-    return sid.replace("/", "_").replace("\\", "_")
+from .data import free_stretches, rollout_window
+from .model import load_model
 
 
-def _filter_logits(logits, top_k=0, top_p=1.0):
-    """Top-k / nucleus (top-p) filtering along the last (vocab) axis.
-
-    logits: (..., V). Returns logits with filtered entries set to -inf.
-    """
-    if top_k and top_k < logits.shape[-1]:
-        kth = logits.topk(top_k, dim=-1).values[..., -1:]
-        logits = logits.masked_fill(logits < kth, float("-inf"))
-
-    if top_p < 1.0:
-        sorted_logits, sorted_idx = torch.sort(logits, descending=True, dim=-1)
-        cum = sorted_logits.softmax(dim=-1).cumsum(dim=-1)
-        remove = cum > top_p
-        remove[..., 1:] = remove[..., :-1].clone()
-        remove[..., 0] = False
-        remove = torch.zeros_like(remove).scatter(-1, sorted_idx, remove)
-        logits = logits.masked_fill(remove, float("-inf"))
-
-    return logits
-
-
-def _sample(logits, temperature=1.0, top_k=0, top_p=1.0, generator=None):
-    """Sample one token per row. logits (M, V) → (M,)."""
-    logits = logits / max(temperature, 1e-6)
-    logits = _filter_logits(logits, top_k=top_k, top_p=top_p)
-    probs = logits.softmax(dim=-1)
-    return torch.multinomial(probs, 1, generator=generator).squeeze(-1)
-
-
-def reference_pieces(n_samples, window, ref_len, max_tokens=0, min_len=64):
+def reference_pieces(n_samples, window, ref_len, min_len=64):
     """``(start, stop)`` stretches of a recording for the session encoder: consecutive
-    ``ref_len``-token pieces of the parts outside ``window``, in time order, at most
-    ``max_tokens`` tokens in total (0 = no limit). If not even one fits (a short
-    recording, or ``max_tokens`` < ``ref_len``), one shorter piece: a multiple of 8
-    tokens, at least ``min_len``."""
+    ``ref_len``-token pieces of the parts outside ``window``, in time order. If not even
+    one fits (a short recording), one shorter piece: a multiple of 8 tokens, at least
+    ``min_len``."""
     pieces = [(first + k * ref_len, first + (k + 1) * ref_len)
               for first, n_starts in free_stretches(n_samples, ref_len, [window])
               for k in range((n_starts - 1) // ref_len + 1)]
-    if max_tokens:
-        pieces = pieces[:max_tokens // ref_len]
     if pieces:
         return pieces
     first, n_starts = max(free_stretches(n_samples, min_len, [window]), key=lambda g: g[1],
                           default=(0, 0))
-    length = min(n_starts + min_len - 1, max_tokens or ref_len, ref_len) // 8 * 8
+    length = min(n_starts + min_len - 1, ref_len) // 8 * 8
     if length < min_len:
-        raise ValueError(f"no {min_len}-token reference stretch outside the window "
-                         f"({n_samples} tokens, --ref-tokens {max_tokens})")
+        raise ValueError(f"no {min_len}-token reference stretch outside the window ({n_samples} tokens)")
     return [(first, first + length)]
 
 
 @torch.no_grad()
 def encode_session(model, tokens, pieces, piece_batch=4):
-    """Session term (C, d_model) of one recording for a model with a session encoder.
+    """Session embedding (C, d_model) of one recording for a model with a session encoder.
 
     tokens: (T, C) int array; pieces: equal-length ``(start, stop)`` stretches. Each
     channel's summary is averaged over the pieces.
@@ -110,213 +65,141 @@ def encode_session(model, tokens, pieces, piece_batch=4):
 
 
 @torch.no_grad()
-def generate(
-    model,
-    context,
-    channel_ids,
-    n_generate,
-    session_ids,
-    temperature=1.0,
-    top_k=0,
-    top_p=1.0,
-    seed=0,
-    session_term=None,
-):
+def generate(model, context, channel_ids, n_generate, session_ids, seed=0, session_term=None):
     """Per-channel autoregressive rollout with O(1)-per-step state caching.
 
     Args:
         context:     (M, n_ctx) int tokens — M independent channel-sequences.
         channel_ids: (M,) int channel index for each row.
         n_generate:  number of new tokens to generate per row.
-        session_ids: (M,) int session index (indexes the session table).
-        temperature / top_k / top_p: sampling controls (defaults = plain
-            multinomial at temperature 1.0).
-        session_term: (M, d_model) session term of each row, for a model with a
+        session_ids: (M,) int session index of each row (lookup session embedding).
+        seed:        seed of the sampling.
+        session_term: (M, d_model) session embedding of each row, for a model with a
             session encoder (``encode_session``).
 
     Returns:
         (M, n_ctx + n_generate) int tokens (context followed by generations).
     """
-    from mamba_ssm.utils.generation import InferenceParams
-
     model.eval()
     device = next(model.parameters()).device
-    context = context.to(device).long()  # (M, n_ctx)
-    channel_ids = channel_ids.to(device).long()  # (M,)
-    M, n_ctx = context.shape
+    context = context.to(device).long()
+    channel_ids = channel_ids.to(device).long()
     session_ids = session_ids.to(device).long()
-    gen = torch.Generator(device=device).manual_seed(seed)
+    M, n_ctx = context.shape
+    rng = torch.Generator(device=device).manual_seed(seed)
     cond = {} if session_term is None else {"session_term": session_term.to(device)}
 
-    total_len = n_ctx + n_generate
-    inference_params = InferenceParams(max_seqlen=total_len, max_batch_size=M)
+    def sample(logits):  # (M, V) → (M,)
+        return torch.multinomial(logits.softmax(dim=-1), 1, generator=rng).squeeze(-1)
 
-    # Prefill: process the whole context (seqlen_offset stays 0 → full forward
-    # path populates each row's conv/SSM cache with the end-of-context state).
-    logits = model(
-        context,
-        channel_ids,
-        inference_params=inference_params,
-        session_ids=session_ids,
-        **cond,
-    )  # (M, n_ctx, V)
-    inference_params.seqlen_offset = n_ctx  # → step mode hereafter
-
-    next_tok = _sample(logits[:, -1], temperature, top_k, top_p, gen)  # (M,)
-    out = [next_tok]
+    # The whole context in one pass, which leaves each row's conv/SSM state in the
+    # cache; then one token at a time.
+    inference_params = InferenceParams(max_seqlen=n_ctx + n_generate, max_batch_size=M)
+    logits = model(context, channel_ids, session_ids, inference_params=inference_params, **cond)
+    inference_params.seqlen_offset = n_ctx
+    out = [sample(logits[:, -1])]
     for _ in range(n_generate - 1):
-        logits = model(
-            next_tok.unsqueeze(1),
-            channel_ids,
-            inference_params=inference_params,
-            session_ids=session_ids,
-            **cond,
-        )  # (M, 1, V)
+        logits = model(out[-1].unsqueeze(1), channel_ids, session_ids,
+                       inference_params=inference_params, **cond)
         inference_params.seqlen_offset += 1
-        next_tok = _sample(logits[:, 0], temperature, top_k, top_p, gen)
-        out.append(next_tok)
-
-    generated = torch.stack(out, dim=1)  # (M, n_generate)
-
-    return torch.cat([context, generated], dim=1)  # (M, total_len)
+        out.append(sample(logits[:, 0]))
+    return torch.cat([context, torch.stack(out, dim=1)], dim=1)
 
 
 def main():
     p = argparse.ArgumentParser(description="Generate rollouts.")
-    p.add_argument("--model", default="meg-mamba", choices=sorted(MODELS))
-    p.add_argument("--run", required=True,
-                   help="run name under $MEG_MAMBA_PROJECT/runs/<model> (or a path)")
-    p.add_argument("--checkpoint", default="best_model.pt",
-                   help="checkpoint file in the run directory, e.g. snapshot_e3.pt")
-    p.add_argument("--inputs", default=None,
-                   help="inputs to take the sessions from (default: the run's)")
-    p.add_argument("--output-dir", default=None)
-    p.add_argument("--n-context", type=int, default=1000)   # 4 s @ 250 Hz
-    p.add_argument("--n-generate", type=int, default=15000)  # 60 s self-conditioned
-    p.add_argument("--session-batch", type=int, default=4,
-                   help="sessions per chunk; kernel batch = session_batch x n_parcels.")
-    p.add_argument("--temperature", type=float, default=1.0)
-    p.add_argument("--top-k", type=int, default=0)
-    p.add_argument("--top-p", type=float, default=1.0)
-    p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--ref-tokens", type=int, default=0,
-                   help="session-encoder models: give the encoder at most this many tokens of the "
-                        "recording outside the rollout window (0 = all of it)")
+    p.add_argument("--run", required=True, help="run directory of train.py or distill.py")
+    p.add_argument("--checkpoint", required=True,
+                   help="checkpoint file in the run directory, e.g. snapshot_e3.pt or distilled.pt")
+    p.add_argument("--out", required=True, help="directory to write the rollouts to")
+    p.add_argument("--data", default=None, help="directory of token files (default: the run's)")
     p.add_argument("--unseen", action="store_true",
-                   help="session-encoder models: roll out the unseen sessions "
-                        "(unseen_sessions in training_config.json) instead of the window sessions")
+                   help="session-encoder models: roll out the unseen sessions instead of the "
+                        "window sessions")
+    p.add_argument("--n-context", type=int, default=1000,
+                   help="real tokens at the start of each rollout window (4 s at 250 Hz); the rest "
+                        "of the window is generated")
+    p.add_argument("--session-batch", type=int, default=8,
+                   help="sessions rolled out together; the kernel batch is this x n_parcels")
     p.add_argument("--chunks", default=None,
-                   help="comma list of session-batch indices to run (default: all). Each "
-                        "batch keeps its index-based seed, so jobs that each run some "
-                        "chunks give the same files as one job running all of them.")
+                   help="comma list of session-batch indices to run (default: all). Each batch "
+                        "has its own sampling seed, so jobs that each run some chunks give the "
+                        "same files as one job running all of them.")
+    p.add_argument("--seed", type=int, default=0, help="seed of the sampling")
     args = p.parse_args()
 
-    # The MIMO kernel prefills the whole context in one chunked pass, so the
-    # context length must be a multiple of chunk_size (8) — same constraint
-    # train.py enforces on --seq-len. (n_generate is unconstrained: it is rolled
-    # out one token at a time through the step kernel.)
     if args.n_context % 8 != 0:
-        raise SystemExit(
-            f"--n-context ({args.n_context}) must be a multiple of 8 for the "
-            f"Mamba-3 MIMO kernel (chunk_size=8)."
-        )
+        raise SystemExit(f"--n-context ({args.n_context}) must be a multiple of 8 (Mamba-3 MIMO kernel).")
 
-    rdir = run_dir(args.model, args.run)
-    training_config = json.loads((rdir / "training_config.json").read_text())
-    if args.inputs is None:
-        in_dir = Path(training_config["inputs_dir"])
-    else:
-        in_dir = inputs_dir(args.inputs)
-    total_len = args.n_context + args.n_generate
-    if (total_len != training_config["holdout_window_len"]
-            or args.seed != training_config["holdout_window_seed"]):
-        raise SystemExit(
-            f"{rdir.name} held out {training_config['holdout_window_len']}-token windows placed "
-            f"with seed {training_config['holdout_window_seed']} and trained on the rest of each "
-            f"session: --n-context + --n-generate and --seed must match them.")
-    manifest, _ = load_inputs(in_dir)
+    run = Path(args.run)
+    config = json.loads((run / "training_config.json").read_text())
+    data_dir = Path(args.data or config["data"])
+    window_len = config["window_len"]
+    n_generate = window_len - args.n_context
+    index = {name: i for i, name in enumerate(config["sessions"])}
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = load_model(rdir / args.checkpoint, device)
+    device = torch.device("cuda")
+    model = load_model(run / args.checkpoint, device)
     C = model.n_parcels
     encoder = model.session_embedding == "encoder"
-    ref_len = training_config.get("ref_len", 0) if encoder else 0
-
     if args.unseen and not encoder:
-        raise SystemExit("--unseen needs a session-encoder model: the lookup has no vector "
-                         "for a session it never trained on.")
-    tag = Path(args.checkpoint).stem + ("_unseen" if args.unseen else "")
-    out = Path(args.output_dir) if args.output_dir else generated_dir(args.model, args.run, tag)
+        raise SystemExit("--unseen needs a session-encoder model: the trained model has no "
+                         "embedding for a session it never trained on.")
+
+    out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    names = config["unseen" if args.unseen else "window"]
     chunks = None if args.chunks is None else {int(c) for c in args.chunks.split(",")}
-    cfg_name = "generate_config.json" if chunks is None else f"generate_config.chunks-{args.chunks.replace(',', '+')}.json"
-    (out / cfg_name).write_text(json.dumps(
-        {**vars(args), "run_dir": str(rdir), "inputs_dir": str(in_dir), "git": git_info()}, indent=2))
-    eval_set = set(training_config["unseen_sessions" if args.unseen else "window_sessions"])
-    entries = [(int(e["index"]), e) for e in manifest["entries"] if int(e["index"]) in eval_set]
-    print(f"Generating for {len(entries)} eval sessions "
-          f"(n_context={args.n_context}, n_generate={args.n_generate}, "
-          f"session_batch={args.session_batch})")
+    print(f"Generating for {len(names)} sessions (n_context={args.n_context}, "
+          f"n_generate={n_generate}, session_batch={args.session_batch})")
 
     n_done = 0
-    for chunk_idx, i in enumerate(range(0, len(entries), args.session_batch)):
+    for chunk_idx, i in enumerate(range(0, len(names), args.session_batch)):
         if chunks is not None and chunk_idx not in chunks:
             continue
-        chunk = entries[i:i + args.session_batch]
-        contexts, reals, sess, sids, terms, n_ref = [], [], [], [], [], []
-        for idx, e in chunk:
-            with h5py.File(tokens_path(e), "r") as h:
-                T = h["tokens"].shape[0]
-                window = rollout_window(T, total_len, idx, args.seed)
-                if window is None:
-                    print(f"  skip {e['session']} ({T} tokens < {total_len})")
-                    continue
-                seg = np.asarray(h["tokens"][window[0]:window[1]], dtype=np.int64)  # (total_len, C)
-                if encoder:
-                    pieces = reference_pieces(T, window, ref_len, args.ref_tokens)
-                    terms.append(encode_session(model, h["tokens"][:], pieces))
-                    n_ref.append(sum(b - a for a, b in pieces))
+        done, contexts, reals, terms, n_ref = [], [], [], [], []
+        for name in names[i:i + args.session_batch]:
+            tokens = np.load(data_dir / f"{name}.npy")  # (T, C)
+            window = rollout_window(len(tokens), window_len, index[name])
+            if window is None:
+                print(f"  skip {name} ({len(tokens)} tokens < {window_len})")
+                continue
+            seg = np.asarray(tokens[window[0]:window[1]], dtype=np.int64)  # (window_len, C)
+            if encoder:
+                pieces = reference_pieces(len(tokens), window, config["ref_len"])
+                terms.append(encode_session(model, tokens, pieces))
+                n_ref.append(sum(b - a for a, b in pieces))
             contexts.append(seg[:args.n_context].T)  # (C, n_ctx)
-            reals.append(seg)  # (total_len, C)
-            sess.append(idx)
-            sids.append(e["session"])
-        if not contexts:
+            reals.append(seg)
+            done.append(name)
+        if not done:
             continue
 
-        B = len(contexts)
-        context = torch.from_numpy(np.stack(contexts)).reshape(B * C, args.n_context)  # (B*C, n_ctx)
-        channel_ids = torch.arange(C).repeat(B)  # (B*C,)
-        session_ids = torch.tensor(sess).repeat_interleave(C)  # (B*C,) session idx per row
-
+        B = len(done)
         gen = generate(
             model,
-            context,
-            channel_ids,
-            args.n_generate,
-            session_ids=session_ids,
-            temperature=args.temperature,
-            top_k=args.top_k,
-            top_p=args.top_p,
-            seed=args.seed + chunk_idx,  # independent sampling stream per chunk
+            torch.from_numpy(np.stack(contexts)).reshape(B * C, args.n_context),
+            torch.arange(C).repeat(B),
+            n_generate,
+            session_ids=torch.tensor([index[name] for name in done]).repeat_interleave(C),
+            seed=args.seed + chunk_idx,
             session_term=torch.cat(terms) if encoder else None,  # (B*C, d_model)
         )
-        gen = gen.cpu().numpy().reshape(B, C, total_len)  # (B, C, total_len)
+        gen = gen.cpu().numpy().reshape(B, C, window_len)
 
-        for j, sid in enumerate(sids):
-            # _safe_name flattens any dataset-prefix slash for the on-disk filename
+        for j, name in enumerate(done):
             np.savez(
-                out / f"{_safe_name(sid)}_gen.npz",
-                generated=gen[j].T.astype(np.int32),  # (total_len, C)
-                real=reals[j].astype(np.int32),  # (total_len, C)
-                session_id=sid, n_context=args.n_context,
-                sfreq=manifest.get("sfreq", 250),
+                out / f"{name}_gen.npz",
+                generated=gen[j].T.astype(np.uint8),  # (window_len, C)
+                real=reals[j].astype(np.uint8),
+                session=name, n_context=args.n_context,
                 **({"n_reference": n_ref[j]} if encoder else {}),
             )
-            n_done += 1
-        print(f"  [{n_done}/{len(entries)}] {sids[0]}…{sids[-1]}"
+        n_done += B
+        print(f"  [{n_done}/{len(names)}] {done[0]}…{done[-1]}"
               + (f" (reference tokens {min(n_ref)}–{max(n_ref)})" if encoder else ""))
 
-    print(f"Done — {n_done} eval sessions → {out}")
+    print(f"Done — {n_done} sessions → {out}")
 
 
 if __name__ == "__main__":

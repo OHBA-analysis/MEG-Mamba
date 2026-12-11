@@ -5,11 +5,11 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "meg-mamba"
 version = "0.2.0"
-description = "Mamba-3 foundation models for tokenized, parcellated MEG"
+description = "A Mamba-3 foundation model for tokenized, parcellated MEG"
 readme = "README.md"
 requires-python = ">=3.10"
 # torch, mamba_ssm (pinned commit) and tilelang are installed by envs/install_mamba3.sh
-dependencies = ["numpy", "h5py"]
+dependencies = ["numpy"]
 
 [tool.setuptools.packages.find]
 include = ["meg_mamba*"]

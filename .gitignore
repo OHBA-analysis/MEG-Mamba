@@ -4,10 +4,10 @@ __pycache__/
 *.egg-info/
 .ipynb_checkpoints/
 
-# Outputs are written outside the repo ($MEG_MAMBA_PROJECT); ignore any local ones
+# Local data and outputs
+tokens/
 runs/
-inputs/
-generated/
+rollouts/
 
 # OS cruft
 .DS_Store

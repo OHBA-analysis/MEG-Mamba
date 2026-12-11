@@ -63,58 +63,64 @@ Build on a GPU node. The script works on Linux x86_64 and ARM (aarch64, e.g. GH2
 
 ## Tokenizer
 
-The model works on mu-law tokens: each parcel time course is z-scored over the session, clipped at 5 standard deviations, mu-law companded (mu = 15) and binned into 256 levels.
+The model works on mu-law tokens. The tokenizer is fixed (nothing is trained): each channel is z-scored over the recording, mu-law companded (mu = 15) over ±5 standard deviations and binned into 256 tokens.
+
+```python
+import numpy as np
+from meg_mamba import tokenize, detokenize
+
+tokens = tokenize(data)                 # (n_samples, n_parcels) float → uint8
+np.save("tokens/sub-01.npy", tokens)
+
+data = detokenize(tokens)               # tokens → standard deviations (bin centres)
+data = detokenize(tokens, sample=True)  # or a uniform draw within each bin
+```
 
 ## Data
 
-The model is trained on [Cam-CAN](https://cam-can.mrc-cbu.cam.ac.uk/dataset/) resting-state only: 621 sessions (one per subject), 96.6 hours at 250 Hz (median 9.3 min/session). The raw (MaxFiltered) MEG data was preprocessed, source reconstructed, and parcellated onto [Schaefer100](https://osl-dynamics.readthedocs.io/en/latest/parcellations/schaefer100.html) with [osl-dynamics](https://github.com/OHBA-analysis/osl-dynamics) (see [tutorial](https://osl-dynamics.readthedocs.io/en/latest/tutorials_build/0-2_meg_batch_processing.html)), then tokenized.
+A dataset is a directory with one `<session>.npy` file of tokens per session, `(n_samples, n_parcels)`. Every session must have the same parcels in the same order.
 
 The sessions are split three ways:
 
 | Sessions | Use |
 |---|---|
-| 62 held out (`holdout_sessions.json`) | never trained on or validated: the test set, rolled out with the session encoder |
-| 62 window sessions | trained on, except one 64 s window each, which is the validation set and what the trained model is rolled out on |
-| 497 others | trained on in full |
+| unseen | never trained on or validated: the test set, rolled out with the session encoder |
+| window | trained on, except one 64 s window each, which is the validation set and what the trained model is rolled out on |
+| the rest | trained on in full |
+
+By default 10% of the sessions are unseen and another 10% are window sessions, drawn at random from `--seed`. To choose them, pass `--split` a JSON file with the lists `unseen` and `window` of session names.
+
+The released model is trained on [Cam-CAN](https://cam-can.mrc-cbu.cam.ac.uk/dataset/) resting-state: 621 sessions (one per subject), 96.6 hours at 250 Hz (median 9.3 min/session), with 62 unseen sessions and 62 window sessions. The raw (MaxFiltered) MEG data was preprocessed, source reconstructed, and parcellated onto [Schaefer100](https://osl-dynamics.readthedocs.io/en/latest/parcellations/schaefer100.html) with [osl-dynamics](https://github.com/OHBA-analysis/osl-dynamics) (see [tutorial](https://osl-dynamics.readthedocs.io/en/latest/tutorials_build/0-2_meg_batch_processing.html)), then tokenized.
 
 ## Training and generation
 
-Commands read two root directories from the environment:
-
-| Variable | What |
-|---|---|
-| `MEG_MAMBA_DATASETS` | dataset releases: `<release>/manifest.csv`, `<release>/<tokenization>/{model,tokenized}/` |
-| `MEG_MAMBA_PROJECT` | outputs: `inputs/<name>/`, `runs/<model>/<run>/`, `generated/<model>/<run>/<checkpoint>/` |
-
 ```bash
-# 1. Inputs for a selection of a release: manifest and frozen held-out sessions
-python -m meg_mamba.prepare --release v1 --tokenization mulaw --dataset camcan --task rest --name v1-mulaw-camcan-rest
+# 1. Train (the defaults are the released recipe); rerun the same command to resume
+python -m meg_mamba.train --data tokens/ --out runs/meg-mamba
 
-# 2. Train (defaults are the released recipe); rerun the same command to resume
-python -m meg_mamba.train --model meg-mamba --inputs v1-mulaw-camcan-rest --run mulaw
+# 2. Distil the trained session embedding into a session encoder
+python -m meg_mamba.distill --teacher runs/meg-mamba --out runs/meg-mamba-encoder
 
-# 3. Distil the trained session embedding into a session encoder
-python -m meg_mamba.distill --model meg-mamba --teacher mulaw --run mulaw-encoder
-
-# 4. Generate rollouts: the trained model on its window sessions, the distilled model on the unseen sessions
-python -m meg_mamba.generate --model meg-mamba --run mulaw --checkpoint snapshot_e3.pt
-python -m meg_mamba.generate --model meg-mamba --run mulaw-encoder --checkpoint distilled.pt --unseen
+# 3. Generate rollouts: the trained model on its window sessions, the distilled model on the unseen sessions
+python -m meg_mamba.generate --run runs/meg-mamba --checkpoint snapshot_e3.pt --out rollouts/trained
+python -m meg_mamba.generate --run runs/meg-mamba-encoder --checkpoint distilled.pt --unseen --out rollouts/unseen
 ```
 
-Multi-GPU training on one node:
+Multi-GPU training on one node (`--batch-size` is the global batch, split evenly between the GPUs):
 
 ```bash
-torchrun --standalone --nproc_per_node=2 -m meg_mamba.train -- --model meg-mamba --inputs v1-mulaw-camcan-rest \
-    --run mulaw
+torchrun --standalone --nproc_per_node=2 -m meg_mamba.train -- --data tokens/ --out runs/meg-mamba
 ```
 
-The `--` stops torchrun reading the training options (it would take `--run` for its own `--run-path`).
-`--batch-size` is the global batch, split evenly between the GPUs. With `--max-steps-per-epoch`, epochs are
-consecutive chunks of back-to-back shuffled passes (e.g. 8 quarter-pass epochs, one snapshot each).
+A run directory holds `model_config.json`, `training_config.json` (the arguments, the session names and the split), `metrics.json` and the checkpoints. To use a model:
 
-Each run records its arguments, inputs and the repo branch/commit (`training_config.json`, `launches.jsonl`).
+```python
+from meg_mamba.model import load_model
 
-On a Slurm cluster, `slurm/submit.sh <cluster> {prepare|train|generate|distill} ...` sets the roots and resources from `slurm/<cluster>/env.sh` (Isambard-AI and Oxford BMRC are provided) and writes the job log next to the outputs. See the header of [submit.sh](slurm/submit.sh).
+model = load_model("runs/meg-mamba-encoder/distilled.pt", device="cuda")
+```
+
+Each rollout file `<session>_gen.npz` holds the `generated` and `real` tokens of the session's rollout window, `(16000, n_parcels)`: a 4 s prompt of real tokens followed by 60 s. `generated` starts with the prompt.
 
 ## Kernel constraints
 
@@ -140,16 +146,13 @@ Practical constraints for the Mamba-3 MIMO kernels (TileLang) on A100 (sm_80), L
 
 ```
 meg_mamba/
-  models/meg_mamba.py      # MEGMamba (+ its arguments and training defaults)
-  models/__init__.py       # model registry, load_model()
-  prepare.py               # build inputs: manifest, held-out sessions
-  data.py                  # per-channel dataset + dataloaders
-  train.py                 # training on one or several GPUs (bf16 AMP, warmup → constant / cosine / WSD LR, resume)
+  tokenizer.py             # mu-law tokenize / detokenize
+  model.py                 # MEGMamba, load_model()
+  data.py                  # token files, the session split, data loaders
+  train.py                 # training on one or several GPUs
   distill.py               # distil the trained session embedding into a session encoder
-  generate.py              # AR generation: window sessions, or unseen sessions with the session encoder
+  generate.py              # rollouts: window sessions, or unseen sessions with the session encoder
   peft.py                  # LoRA / freezing helpers for fine-tuning
-  paths.py                 # the dataset and project roots
-slurm/                     # submit.sh + per-cluster settings (isambard/, bmrc/)
 envs/                      # install_mamba3.sh + mamba3_requirements.txt (mamba3)
 ```
 

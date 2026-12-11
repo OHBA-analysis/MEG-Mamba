@@ -1,23 +1,23 @@
-"""Train a model.
+"""Train MEG-Mamba.
 
-Training loop with bf16 AMP, linear warmup then a constant, cosine or WSD LR, best/latest
-checkpointing, periodic snapshots, and resume. One GPU with ``python -m meg_mamba.train``;
-several GPUs on one node with ``torchrun --nproc_per_node=N -m meg_mamba.train`` (data
-parallel; ``--batch-size`` is the global batch, split evenly between the GPUs).
+Next-token training with bf16 autocast and AdamW. The learning rate warms up linearly,
+stays constant, then follows a cosine to zero over the last epoch. One GPU with
+``python -m meg_mamba.train``; several GPUs on one node with
+``torchrun --nproc_per_node=N -m meg_mamba.train --`` (data parallel; ``--batch-size`` is
+the global batch, split evenly between the GPUs).
 
-Writes to ``$MEG_MAMBA_PROJECT/runs/<model>/<run>/``: ``model_config.json``,
-``training_config.json`` (every argument, the inputs used and the repo
-branch/commit), ``launches.jsonl`` (commit of every launch/resume), ``metrics.json`` (one row per epoch), ``latest.pt``,
-``best_model.pt`` and ``snapshot_e<N>.pt``. Rerun the same command to resume.
+The data is a directory of token files (``data.py``). Sessions in the split's ``unseen``
+list are never trained on or validated; each session in its ``window`` list loses one
+rollout window, and those windows are the validation set. Without ``--split`` a random
+split is drawn from ``--seed``.
 
-The held-out sessions of the inputs are never trained on or validated (the unseen
-sessions). ``--n-window-sessions`` other sessions each lose one rollout window, which is
-the validation set and what ``generate.py`` rolls out. Both lists are recorded in
-``training_config.json`` (``unseen_sessions``, ``window_sessions``).
+Writes to ``--out``: ``model_config.json``, ``training_config.json`` (the arguments, the
+session names in index order and the split), ``metrics.json`` (one row per epoch),
+``latest.pt`` and ``snapshot_e<N>.pt``. Rerun the same command to resume.
 
-Example (the released MEG-Mamba recipe is the default):
+Example (the defaults are the released recipe):
 
-    python -m meg_mamba.train --model meg-mamba --inputs v1-mulaw-camcan-rest --run mulaw
+    python -m meg_mamba.train --data tokens/ --out runs/meg-mamba
 """
 
 import argparse
@@ -35,37 +35,29 @@ import numpy as np
 import torch
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
-from torch.utils.data import DistributedSampler
 
-torch.multiprocessing.set_sharing_strategy("file_system")
+from .data import create_dataloaders, draw_split, list_sessions, load_split, load_tokens, rollout_window
+from .model import MEGMamba
+from .tokenizer import N_TOKENS
 
-from . import models
-from .data import create_dataloaders, load_inputs
-from .paths import inputs_dir, run_dir
-from .utils import git_info
+WEIGHT_DECAY = 0.01
+BETAS = (0.9, 0.95)
+GRAD_CLIP = 1.0
+LOG_EVERY = 50
+CHECKPOINT_EVERY = 500  # steps between saves of latest.pt within an epoch
 
 
-def get_lr(step, warmup_steps, max_lr, schedule="constant", total_steps=None, min_lr=0.0, decay_steps=0):
-    """Learning rate at ``step``.
-
-    Linear warmup over ``warmup_steps`` to ``max_lr``, then:
-
-    - ``"constant"``: ``max_lr``;
-    - ``"cosine"``: cosine decay from ``max_lr`` to ``min_lr`` at ``total_steps``;
-    - ``"wsd"`` (warmup-stable-decay): ``max_lr`` until ``total_steps - decay_steps``, then a
-      cosine decay to ``min_lr`` at ``total_steps``.
-
-    Held at ``min_lr`` after ``total_steps``.
-    """
+def get_lr(step, warmup_steps, max_lr, total_steps, decay_steps):
+    """Learning rate at ``step``: linear warmup over ``warmup_steps`` to ``max_lr``,
+    constant until ``total_steps - decay_steps``, then a cosine to zero at
+    ``total_steps``."""
     if step < warmup_steps:
         return max_lr * (step + 1) / max(1, warmup_steps)
-    if schedule == "constant":
-        return max_lr
-    start = warmup_steps if schedule == "cosine" else max(warmup_steps, total_steps - decay_steps)
+    start = max(warmup_steps, total_steps - decay_steps)
     if step < start:
         return max_lr
     progress = min(1.0, (step - start) / max(1, total_steps - start))
-    return min_lr + 0.5 * (max_lr - min_lr) * (1 + math.cos(math.pi * progress))
+    return 0.5 * max_lr * (1 + math.cos(math.pi * progress))
 
 
 class BatchLoss(torch.nn.Module):
@@ -79,17 +71,7 @@ class BatchLoss(torch.nn.Module):
         return self.model.batch_loss(batch)
 
 
-def batch_stream(loader, first_pass=0):
-    """Shuffled passes over ``loader``, back to back, starting at pass ``first_pass``."""
-    n = first_pass
-    while True:
-        if isinstance(loader.sampler, DistributedSampler):
-            loader.sampler.set_epoch(n)
-        yield from loader
-        n += 1
-
-
-def save_checkpoint(path, model, optimizer, epoch, global_step, best_val):
+def save_checkpoint(path, model, optimizer, epoch, global_step):
     """Write a training checkpoint to ``path`` via a temporary file, so an interrupted save
     leaves the previous checkpoint intact."""
     path = Path(path)
@@ -100,11 +82,8 @@ def save_checkpoint(path, model, optimizer, epoch, global_step, best_val):
             "optimizer": optimizer.state_dict(),
             "epoch": epoch,
             "global_step": global_step,
-            "best_val": best_val,
             "torch_rng_state": torch.get_rng_state(),
-            "cuda_rng_state": (
-                torch.cuda.get_rng_state() if torch.cuda.is_available() else None
-            ),
+            "cuda_rng_state": torch.cuda.get_rng_state(),
         },
         tmp,
     )
@@ -112,17 +91,15 @@ def save_checkpoint(path, model, optimizer, epoch, global_step, best_val):
 
 
 @torch.no_grad()
-def evaluate(model, val_loader, device, amp_dtype, max_batches=0, distributed=False):
+def evaluate(model, val_loader, device, distributed=False):
+    """Mean loss and metrics over the validation windows."""
     model.eval()
-    # Weight each batch's mean by its row count so the final partial batch
-    # (val_loader has no drop_last) doesn't get over-weighted. Every sequence is
-    # the same length, so row-weighting recovers the exact token-level mean.
+    # Each batch's mean is weighted by its row count, so the final partial batch isn't
+    # over-weighted. Every sequence is the same length, so this is the token-level mean.
     tot_ce, tot_top1, tot_ent, tot_conf, n = 0.0, 0.0, 0.0, 0.0, 0
-    for i, batch in enumerate(val_loader):
-        if max_batches and i >= max_batches:
-            break
+    for batch in val_loader:
         batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
-        with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=amp_dtype is not None):
+        with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
             _, m = model.batch_loss(batch)
         nb = batch["input_seq"].shape[0]
         tot_ce += m["ce"] * nb
@@ -144,83 +121,36 @@ def evaluate(model, val_loader, device, amp_dtype, max_batches=0, distributed=Fa
 
 
 def parse_args():
-    # torchrun is given "-m meg_mamba.train -- <args>" (its own parser would otherwise
-    # take --run as an abbreviation of --run-path); drop the separator it passes on.
+    # torchrun is given "-m meg_mamba.train -- <args>", so that its own parser leaves the
+    # training options alone; drop the separator it passes on.
     if sys.argv[1:2] == ["--"]:
         del sys.argv[1]
-    # The model's own arguments depend on --model, so parse that first.
-    pre = argparse.ArgumentParser(add_help=False)
-    pre.add_argument("--model", default="meg-mamba", choices=sorted(models.MODELS))
-    model_name = pre.parse_known_args()[0].model
-    spec = models.get(model_name)
-
-    p = argparse.ArgumentParser(description="Train a model.", parents=[pre])
-    p.add_argument("--inputs", required=True,
-                   help="inputs directory name under $MEG_MAMBA_PROJECT/inputs (or a path), built by prepare.py")
-    p.add_argument("--run", required=True,
-                   help="run name; outputs go to $MEG_MAMBA_PROJECT/runs/<model>/<run> (or a path)")
-    p.add_argument("--seq-len", type=int, default=1000)  # 4 s @ 250 Hz
-    p.add_argument("--n-window-sessions", type=int, default=62,
-                   help="sessions whose rollout window is held out for validation, drawn from the "
-                        "sessions not held out with --holdout-window-seed")
-    p.add_argument("--holdout-window-len", type=int, default=16000,
-                   help="tokens per held-out window (generate.py's --n-context + --n-generate)")
-    p.add_argument("--holdout-window-seed", type=int, default=0,
-                   help="generate.py's --seed, which places the windows")
-
-    spec.add_args(p)
-
-    # Optimizer
+    p = argparse.ArgumentParser(description="Train MEG-Mamba.")
+    p.add_argument("--data", required=True, help="directory of <session>.npy token files")
+    p.add_argument("--out", required=True, help="run directory to write to")
+    p.add_argument("--split", default=None,
+                   help="JSON file with the lists 'unseen' and 'window' of session names "
+                        "(default: 10%% of the sessions each, drawn from --seed)")
+    p.add_argument("--window-len", type=int, default=16000,
+                   help="tokens of the rollout window held out of each window session "
+                        "(a 4 s prompt + 60 s at 250 Hz)")
+    p.add_argument("--d-model", type=int, default=512)
+    p.add_argument("--n-layers", type=int, default=4)
+    p.add_argument("--seq-len", type=int, default=1000, help="tokens per training sequence (4 s at 250 Hz)")
     p.add_argument("--batch-size", type=int, default=512,
                    help="channel-sequences per step (the global batch, split evenly between the GPUs)")
     p.add_argument("--lr", type=float, default=1e-4)
-    p.add_argument("--weight-decay", type=float, default=0.01)
-    p.add_argument("--warmup-steps", type=int, default=2000, help="linear LR warmup, in steps")
-    p.add_argument("--schedule", default="wsd", choices=["constant", "cosine", "wsd"],
-                   help="LR after warmup: constant; cosine decay to --min-lr at the end of --epochs; "
-                        "or wsd, constant then a cosine decay to --min-lr over the last --decay-epochs "
-                        "(the end is set by --epochs, so keep it fixed on resume).")
-    p.add_argument("--decay-epochs", type=float, default=1.0,
-                   help="wsd: length of the final decay, in epochs (of --max-steps-per-epoch steps if set)")
-    p.add_argument("--min-lr", type=float, default=0.0, help="final LR of the cosine / wsd decay")
-    p.add_argument("--epochs", type=int, default=3)
-    p.add_argument("--grad-clip", type=float, default=1.0)
-    p.add_argument("--no-amp", action="store_true", help="Disable bf16 autocast (train in fp32).")
-
-    # IO
-    p.add_argument("--snapshot-every", type=int, default=1)
-    p.add_argument("--checkpoint-every", type=int, default=500,
-                   help="Steps between mid-epoch rolling saves to latest.pt "
-                        "(crash safety; 0 disables). Overwrites one file, so it "
-                        "costs no extra disk. On resume the in-progress epoch "
-                        "re-runs from its start with the saved (warmed) weights.")
-    p.add_argument("--no-resume", action="store_true",
-                   help="start from scratch even if <run>/latest.pt exists")
-    p.add_argument("--log-every", type=int, default=50)
-    p.add_argument("--num-workers", type=int, default=0,
-                   help="DataLoader worker processes assembling batches (0 = main process)")
-    p.add_argument("--max-steps-per-epoch", type=int, default=0,
-                   help="fixed-length epochs of this many steps (0 = one full pass per epoch). Epochs "
-                        "are then consecutive chunks of back-to-back shuffled passes, so e.g. 8 "
-                        "epochs of a quarter pass cover the data twice")
-    p.add_argument("--max-val-batches", type=int, default=0,
-                   help="evaluate on at most this many held-out batches per GPU (0 = all)")
+    p.add_argument("--warmup-steps", type=int, default=2000)
+    p.add_argument("--epochs", type=int, default=3,
+                   help="passes over the data; the learning rate decays to zero over the last one")
     p.add_argument("--seed", type=int, default=42,
-                   help="RNG seed (Python/NumPy/torch+CUDA) for reproducible data "
-                        "order + weight init. NB: the Mamba-3 GPU kernels are not "
-                        "bitwise-deterministic, so runs are closely but not "
-                        "bit-identically reproducible.")
-    p.set_defaults(**spec.TRAIN_DEFAULTS)
-    return p.parse_args(), spec
+                   help="seed for the weight init and the data order. The Mamba-3 GPU kernels are "
+                        "not bitwise deterministic, so runs repeat closely but not exactly.")
+    return p.parse_args()
 
 
 def main():
-    args, spec = parse_args()
-
-    # Reproducibility: seed Python / NumPy / torch (+ CUDA) before any RNG use
-    # (weight init, DataLoader shuffle). Bit-identical reproduction isn't possible
-    # — the Mamba-3 TileLang kernels are nondeterministic on GPU — but this fixes
-    # the data order and weight init so runs are closely reproducible.
+    args = parse_args()
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -237,168 +167,123 @@ def main():
         if rank:
             builtins.print = lambda *a, **k: None
     else:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        device = torch.device("cuda")
     main_process = rank == 0
-    amp_dtype = None if args.no_amp else torch.bfloat16
-    out = run_dir(args.model, args.run)
+    out = Path(args.out)
     if main_process:
         out.mkdir(parents=True, exist_ok=True)
 
-    # Mamba-3 MIMO kernel requires seq_len divisible by chunk_size (8).
     if args.seq_len % 8 != 0:
-        raise SystemExit(
-            f"--seq-len ({args.seq_len}) must be a multiple of 8 for the "
-            f"Mamba-3 MIMO kernel (chunk_size=8)."
-        )
+        raise SystemExit(f"--seq-len ({args.seq_len}) must be a multiple of 8 (Mamba-3 MIMO kernel).")
 
-    # Inputs: manifest and frozen held-out sessions. Data dims come from the manifest so
-    # the model always matches the tokens.
-    in_dir = inputs_dir(args.inputs)
-    manifest, holdout_sessions = load_inputs(in_dir)
-    n_parcels = manifest["n_parcels"]
-    vocab_size = int(manifest["vocab_size"])
-    n_sessions = max(int(e["index"]) for e in manifest["entries"]) + 1
-
-    # Split: the held-out sessions are unseen; the window sessions are drawn from the rest.
-    unseen_sessions = sorted(int(s) for s in holdout_sessions)
-    rest = sorted({int(e["index"]) for e in manifest["entries"]} - set(unseen_sessions))
-    if args.n_window_sessions > len(rest):
-        raise SystemExit(f"--n-window-sessions {args.n_window_sessions} > {len(rest)} sessions")
-    rng = np.random.RandomState(args.holdout_window_seed)
-    window_sessions = sorted(int(s) for s in rng.choice(rest, args.n_window_sessions, replace=False))
-    args.window_sessions = window_sessions
-    args.unseen_sessions = unseen_sessions
-    print(f"Inputs: {in_dir} | {n_sessions} sessions")
+    # Sessions and split
+    names = list_sessions(args.data)
+    index = {name: i for i, name in enumerate(names)}
+    split = load_split(args.split, names) if args.split else draw_split(names, args.seed)
+    trained = [name for name in names if name not in set(split["unseen"])]
+    tokens = load_tokens(args.data, trained)
+    session_ids = [index[name] for name in trained]
+    spans = {}
+    for i, name in enumerate(trained):
+        if name in set(split["window"]):
+            span = rollout_window(len(tokens[i]), args.window_len, index[name])
+            if span is None:
+                print(f"  {name}: shorter than --window-len, trained on in full")
+            else:
+                spans[i] = span
+    if not spans:
+        raise SystemExit(f"no window session has {args.window_len} tokens.")
 
     train_loader, val_loader = create_dataloaders(
-        manifest, window_sessions, args.holdout_window_len, args.holdout_window_seed,
-        unseen_sessions=unseen_sessions,
-        batch_size=args.batch_size,
-        seq_len=args.seq_len,
-        num_workers=args.num_workers,
-        rank=rank,
-        world_size=world_size,
-        seed=args.seed,
-    )
+        tokens, session_ids, spans, args.batch_size, args.seq_len,
+        rank=rank, world_size=world_size, seed=args.seed)
 
     # Model
-    model_kwargs = spec.model_kwargs(args, n_parcels, vocab_size, n_sessions)
-    model = spec.MODEL_CLASS(**model_kwargs).to(device)
+    model = MEGMamba(n_parcels=tokens[0].shape[1], vocab_size=N_TOKENS, d_model=args.d_model,
+                     n_layers=args.n_layers, session_embedding="lookup", n_sessions=len(names)).to(device)
     step_loss = BatchLoss(model)
     if distributed:
         step_loss = DistributedDataParallel(step_loss, device_ids=[device.index], broadcast_buffers=False)
 
     n_params = sum(p.numel() for p in model.parameters())
-    print(f"{args.model}: {n_params/1e6:.2f}M params, {len(window_sessions)} window sessions "
-          f"(validation), {len(unseen_sessions)} sessions unseen, {world_size} GPU(s)")
+    print(f"MEG-Mamba: {n_params / 1e6:.2f}M params | {len(names)} sessions: {len(split['unseen'])} "
+          f"unseen, {len(spans)} with a validation window | {world_size} GPU(s)")
 
     if main_process:
-        (out / "model_config.json").write_text(json.dumps({"model": args.model, **model_kwargs}, indent=2))
-        record = {**vars(args), "inputs_dir": str(in_dir), "n_parameters": n_params,
-                  "world_size": world_size, "git": git_info(), "mamba_ssm": mamba_ssm.__version__}
+        (out / "model_config.json").write_text(json.dumps(model.config, indent=2))
+        record = {**vars(args), "sessions": names, "unseen": split["unseen"], "window": split["window"],
+                  "n_parameters": n_params, "world_size": world_size, "mamba_ssm": mamba_ssm.__version__}
         (out / "training_config.json").write_text(json.dumps(record, indent=2))
-        with open(out / "launches.jsonl", "a") as f:  # one line per launch/resume
-            f.write(json.dumps({"epochs": args.epochs, "world_size": world_size, **record["git"]}) + "\n")
 
-    optimizer = torch.optim.AdamW(
-        model.parameters(), lr=args.lr, weight_decay=args.weight_decay,
-        betas=(0.9, 0.95),
-    )
-
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=WEIGHT_DECAY, betas=BETAS)
     steps_per_epoch = len(train_loader)
-    if args.max_steps_per_epoch:
-        steps_per_epoch = min(steps_per_epoch, args.max_steps_per_epoch)
-    warmup_steps = args.warmup_steps
+    total_steps = args.epochs * steps_per_epoch
 
     # Resume
-    start_epoch, global_step, best_val = 0, 0, float("inf")
+    start_epoch, global_step = 0, 0
     metrics_log = []
     latest_path = out / "latest.pt"
-    if not args.no_resume and latest_path.exists():
+    if latest_path.exists():
         ckpt = torch.load(latest_path, map_location=device, weights_only=False)
         model.load_state_dict(ckpt["model"])
         optimizer.load_state_dict(ckpt["optimizer"])
-        start_epoch = ckpt["epoch"]      # epochs completed so far (1-indexed)
+        start_epoch = ckpt["epoch"]  # epochs completed so far
         global_step = ckpt["global_step"]
-        best_val = ckpt["best_val"]
         torch.set_rng_state(ckpt["torch_rng_state"].cpu())
-        if ckpt.get("cuda_rng_state") is not None and torch.cuda.is_available():
-            torch.cuda.set_rng_state(ckpt["cuda_rng_state"].cpu())
+        torch.cuda.set_rng_state(ckpt["cuda_rng_state"].cpu())
         if (out / "metrics.json").exists():
-            metrics_log = json.loads((out / "metrics.json").read_text())
-            # Keep only completed-epoch rows. If a crash landed between the
-            # metrics.json write and the end-of-epoch checkpoint, metrics_log can
-            # hold a row for the epoch we're about to re-run; drop it so that
-            # epoch isn't logged twice.
-            metrics_log = metrics_log[:start_epoch]
+            # Rows of completed epochs only: a crash between the metrics write and the
+            # end-of-epoch checkpoint leaves a row for the epoch that is run again.
+            metrics_log = json.loads((out / "metrics.json").read_text())[:start_epoch]
         print(f"Resuming at epoch {start_epoch + 1} (global_step {global_step})")
 
-    total_steps = args.epochs * steps_per_epoch
-    decay_steps = round(args.decay_epochs * steps_per_epoch) if args.schedule == "wsd" else 0
-    sched = {"constant": "constant",
-             "cosine": f"cosine to {args.min_lr} at step {total_steps}",
-             "wsd": f"constant, then cosine to {args.min_lr} from step {total_steps - decay_steps} "
-                    f"to {total_steps}"}[args.schedule]
-    print(f"{steps_per_epoch} steps/epoch, {warmup_steps} warmup steps, LR {args.lr} (warmup → {sched})")
-
-    stream = None
-    if args.max_steps_per_epoch:
-        # On resume, start a fresh shuffled pass after the passes already used.
-        stream = batch_stream(train_loader, first_pass=start_epoch * steps_per_epoch // len(train_loader))
+    print(f"{steps_per_epoch} steps/epoch, {args.warmup_steps} warmup steps, LR {args.lr} (warmup → "
+          f"constant, then cosine to zero from step {total_steps - steps_per_epoch} to {total_steps})")
 
     model.train()
-    for epoch in range(start_epoch + 1, args.epochs + 1):   # epochs are 1-indexed (1..N)
+    for epoch in range(start_epoch + 1, args.epochs + 1):  # epochs are 1-indexed
         t0 = time.time()
-        if distributed and stream is None:
+        if distributed:
             train_loader.sampler.set_epoch(epoch)
-        if torch.cuda.is_available():
-            torch.cuda.reset_peak_memory_stats()
+        torch.cuda.reset_peak_memory_stats()
         run_ce, run_top1, gnorm_sum, gnorm_max = 0.0, 0.0, 0.0, 0.0
         t_log = time.time()
         lr = args.lr
-        batches = train_loader if stream is None else (next(stream) for _ in range(steps_per_epoch))
-        for it, batch in enumerate(batches):
-            if it >= steps_per_epoch:
-                break
-            lr = get_lr(global_step, warmup_steps, args.lr, args.schedule, total_steps, args.min_lr, decay_steps)
+        for it, batch in enumerate(train_loader):
+            lr = get_lr(global_step, args.warmup_steps, args.lr, total_steps, steps_per_epoch)
             for g in optimizer.param_groups:
                 g["lr"] = lr
 
             batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
-            with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=amp_dtype is not None):
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
                 loss, m = step_loss(batch)
 
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
-            gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+            gnorm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), GRAD_CLIP))
             optimizer.step()
             global_step += 1
             run_ce += m["ce"]
             run_top1 += m["top1_acc"]
-            g = float(gnorm)
-            gnorm_sum += g
-            gnorm_max = max(gnorm_max, g)
+            gnorm_sum += gnorm
+            gnorm_max = max(gnorm_max, gnorm)
 
-            # Mid-epoch crash-safety: overwrite latest.pt every N steps. Store
-            # `epoch - 1` as epochs-completed so --resume re-runs this still
-            # in-progress epoch from its start with the warmed weights (the
-            # DataLoader can't resume mid-epoch); global_step is preserved so
-            # the LR-warmup schedule continues seamlessly.
-            if main_process and args.checkpoint_every and global_step % args.checkpoint_every == 0:
-                save_checkpoint(latest_path, model, optimizer, epoch - 1, global_step, best_val)
+            # latest.pt records the epochs completed, so a resume runs the epoch in
+            # progress again from its start with these weights; global_step is kept,
+            # so the learning-rate schedule carries on.
+            if main_process and global_step % CHECKPOINT_EVERY == 0:
+                save_checkpoint(latest_path, model, optimizer, epoch - 1, global_step)
 
-            if it % args.log_every == 0:
+            if it % LOG_EVERY == 0:
                 now = time.time()
-                s_step = (now - t_log) / (args.log_every if it else 1)
+                s_step = (now - t_log) / (LOG_EVERY if it else 1)
                 t_log = now
-                print(f"e{epoch} it{it}/{steps_per_epoch} "
-                      f"ce {m['ce']:.4f} top1 {m['top1_acc']:.3f} "
-                      f"lr {lr:.2e} gnorm {float(gnorm):.2f} {s_step:.3f} s/step")
+                print(f"e{epoch} it{it}/{steps_per_epoch} ce {m['ce']:.4f} top1 {m['top1_acc']:.3f} "
+                      f"lr {lr:.2e} gnorm {gnorm:.2f} {s_step:.3f} s/step")
 
         t_train = time.time() - t0
-        peak_gb = torch.cuda.max_memory_allocated() / 1e9 if torch.cuda.is_available() else 0.0
-        # Validation = the held-out windows of the window sessions.
-        val = evaluate(model, val_loader, device, amp_dtype, args.max_val_batches, distributed)
+        peak_gb = torch.cuda.max_memory_allocated() / 1e9
+        val = evaluate(model, val_loader, device, distributed)
         if distributed:
             sums = torch.tensor([run_ce, run_top1], dtype=torch.float64, device=device)
             dist.all_reduce(sums)
@@ -408,41 +293,27 @@ def main():
         gnorm_mean = gnorm_sum / max(1, steps_per_epoch)
         dt = time.time() - t0
         print(f"== epoch {epoch}: train_ce {train_ce:.4f} train_top1 {train_top1:.3f} "
-              f"heldout_ce {val['val_ce']:.4f} heldout_top1 {val['val_top1']:.3f} "
-              f"heldout_ent {val['val_entropy']:.3f} gnorm~{gnorm_mean:.2f} "
+              f"val_ce {val['val_ce']:.4f} val_top1 {val['val_top1']:.3f} "
+              f"val_ent {val['val_entropy']:.3f} gnorm~{gnorm_mean:.2f} "
               f"({dt:.0f}s, {t_train / max(1, steps_per_epoch):.3f} s/step, peak {peak_gb:.1f} GB) ==")
         metrics_log.append({
             "epoch": epoch,
-            # train (mean over the epoch)
             "train_ce": train_ce,
             "train_top1": train_top1,
-            "train_ppl": float(np.exp(train_ce)),
             "grad_norm_mean": gnorm_mean,
             "grad_norm_max": gnorm_max,
             "lr": lr,
-            # held-out windows (validation)
-            "heldout_ce": val["val_ce"],
-            "heldout_top1": val["val_top1"],
-            "heldout_ppl": float(np.exp(val["val_ce"])),
-            "heldout_entropy": val["val_entropy"],
-            "heldout_top1_prob": val["val_top1_prob"],
+            **val,
             "time_s": dt,
             "s_per_step": t_train / max(1, steps_per_epoch),
             "peak_gpu_gb": peak_gb,
         })
-        new_best = val["val_ce"] < best_val
-        if new_best:
-            best_val = val["val_ce"]
         if main_process:
             (out / "metrics.json").write_text(json.dumps(metrics_log, indent=2))
-            save_checkpoint(latest_path, model, optimizer, epoch, global_step, best_val)
-            if new_best:
-                save_checkpoint(out / "best_model.pt", model, optimizer, epoch, global_step, best_val)
-                print(f"  new best val_ce {best_val:.4f}")
-            if args.snapshot_every and epoch % args.snapshot_every == 0:
-                save_checkpoint(out / f"snapshot_e{epoch}.pt", model, optimizer, epoch, global_step, best_val)
+            save_checkpoint(latest_path, model, optimizer, epoch, global_step)
+            save_checkpoint(out / f"snapshot_e{epoch}.pt", model, optimizer, epoch, global_step)
 
-    print(f"Done. best val_ce {best_val:.4f}")
+    print(f"Done — {out}")
     if distributed:
         dist.barrier()
         dist.destroy_process_group()

@@ -23,19 +23,11 @@ Works on Linux x86_64 and ARM (aarch64). Built for A100 (sm_80), L4 (sm_89) and 
 
 `training_config.json` records the mamba_ssm version a model was trained with, and `load_model` refuses a checkpoint trained with another version: Mamba-3's decay activation changed between versions, so the same weights give a different model.
 
-## In Slurm jobs
+## In job scripts
 
-`slurm/submit.sh` activates the env through `slurm/<cluster>/env.sh`. In your own job scripts:
+Activate the env, and put its own `nvcc` on the path for the TileLang kernel compiler if the system has another:
 
 ```bash
-# Oxford BMRC
-source /apps/eb/el8/2023a/skylake/software/Miniforge3/24.1.2-0/etc/profile.d/conda.sh
 conda activate mamba3
-export PATH="$CONDA_PREFIX/bin:$PATH"   # the env's own nvcc for the TileLang JIT
-
-# Isambard-AI
-source ~/packages/miniforge3/bin/activate
-conda activate mamba3
+export PATH="$CONDA_PREFIX/bin:$PATH"
 ```
-
-No `module load` is needed on either.
