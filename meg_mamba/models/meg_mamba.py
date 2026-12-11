@@ -4,9 +4,8 @@ Each channel is modelled independently by a shared Mamba-3 backbone.
 
 Two terms are added to the token embedding at the input:
 - a learned per-parcel **channel embedding**.
-- a **session embedding** produced by a small MLP. Its input is either
-  (``session_embedding="lookup"``) a learned vector per session concatenated with
-  a learned vector per parcel, or (``session_embedding="encoder"``) the output of a
+- a **session embedding**: either (``session_embedding="lookup"``) a learned vector
+  per session, or (``session_embedding="encoder"``) a linear layer on the output of a
   small Mamba-3 **session encoder** that reads a long reference stretch of the same
   session and parcel and averages over time.
 
@@ -16,9 +15,8 @@ distilled from it (``distill.py``) and works on sessions that were never trained
 Pipeline:
 
     tokens (N, L) int  +  channel_ids (N,)  +  session_ids (N,)
-      → token_emb(x) + channel_emb[cid]
-        + session_MLP([session_table[sid], session_parcel_emb[cid]])      (N, L, d_model)
-        (encoder: session_MLP(session_encoder(reference tokens (N, R))))
+      → token_emb(x) + channel_emb[cid] + session_emb[sid]               (N, L, d_model)
+        (encoder: session_proj(session_encoder(reference tokens (N, R))))
       → [ Mamba-3 (MIMO) + SwiGLU FFN, RMSNorm, residual ] * N_layers      (N, L, d_model)
       → final RMSNorm → shared Linear head  (N, L, V)
 
@@ -179,10 +177,8 @@ class MEGMamba(nn.Module):
         mimo_rank=4,
         is_outproj_norm=True,
         loss_start=50,
-        sess_emb_hidden_dim=128,
         session_embedding="lookup",
         n_sessions=0,
-        sess_emb_dim=64,
         enc_d_model=64,
         enc_n_layers=1,
         enc_headdim=32,
@@ -198,28 +194,18 @@ class MEGMamba(nn.Module):
         if session_embedding == "lookup":
             if not n_sessions:
                 raise ValueError("n_sessions must be > 0 for the lookup session embedding.")
-            # One learned vector per session and one per parcel (nn.Embedding's N(0, 1) init).
-            self.session_table = nn.Embedding(n_sessions, sess_emb_dim)
-            self.session_parcel_emb = nn.Embedding(n_parcels, sess_emb_dim)
-            mlp_in = 2 * sess_emb_dim
+            self.session_emb = nn.Embedding(n_sessions, d_model)
         elif session_embedding == "encoder":
             self.session_encoder = SessionEncoder(
                 vocab_size, enc_d_model, enc_n_layers, d_state, expand, enc_headdim, mimo_rank,
                 is_outproj_norm, warmup=loss_start)
-            mlp_in = enc_d_model
+            self.session_proj = nn.Linear(enc_d_model, d_model)
         else:
             raise ValueError(f"unknown session_embedding {session_embedding!r}")
 
         # Embeddings
         self.token_emb = nn.Embedding(vocab_size, d_model)
         self.channel_emb = nn.Embedding(n_parcels, d_model)
-        self.sess_emb_mlp = nn.Sequential(
-            nn.Linear(mlp_in, sess_emb_hidden_dim),
-            nn.GELU(),
-            nn.Linear(sess_emb_hidden_dim, sess_emb_hidden_dim),
-            nn.GELU(),
-            nn.Linear(sess_emb_hidden_dim, d_model),
-        )
 
         # Backbone: Mamba-3 (MIMO) + SwiGLU FFN, pre-norm residual
         self.mamba_norms, self.mamba_blocks, self.ffn_norms, self.ffns = _mamba_stack(
@@ -242,10 +228,11 @@ class MEGMamba(nn.Module):
             nn.init.normal_(self.token_emb.weight, mean=0.0, std=0.02)
             nn.init.normal_(self.channel_emb.weight, mean=0.0, std=0.02)
 
-            # Start the embedding MLP near zero (mirrors the std=0.02 embedding init)
-            # so the backbone warms up before the session term kicks in.
-            nn.init.normal_(self.sess_emb_mlp[-1].weight, mean=0.0, std=0.02)
-            nn.init.zeros_(self.sess_emb_mlp[-1].bias)
+            if self.session_embedding == "lookup":
+                nn.init.normal_(self.session_emb.weight, mean=0.0, std=0.02)
+            else:
+                nn.init.normal_(self.session_proj.weight, mean=0.0, std=0.02)
+                nn.init.zeros_(self.session_proj.bias)
 
             # Small head init so initial predictions are near-uniform (CE ≈ logV).
             self.head.weight.mul_(scale)
@@ -293,10 +280,7 @@ class MEGMamba(nn.Module):
             if term is None:
                 term = self.session_term(self.session_encoder(cond["session_ref"]))
             return h + term.unsqueeze(1)
-        lookup = torch.cat(
-            [self.session_table(session_ids), self.session_parcel_emb(channel_ids)], dim=-1
-        )  # (N, 2 * sess_emb_dim)
-        return h + self.sess_emb_mlp(lookup).unsqueeze(1)
+        return h + self.session_emb(session_ids).unsqueeze(1)
 
     def session_term(self, summary):
         """Session term (N, d_model) from session-encoder summaries (N, enc_d_model).
@@ -304,7 +288,7 @@ class MEGMamba(nn.Module):
         The mean of the summaries of several reference stretches (``session_encoder``
         outputs) can be passed; give the result to forward() as ``session_term``.
         """
-        return self.sess_emb_mlp(summary)
+        return self.session_proj(summary)
 
     def backbone(self, h, inference_params=None):
         """Mamba-3 (MIMO) + SwiGLU FFN stack, pre-norm residual → (N, L, d_model)."""
@@ -332,7 +316,7 @@ class MEGMamba(nn.Module):
             tokens: (N, L) int tokens in [0, vocab_size) — N channel-sequences.
             channel_ids: (N,) int parcel index for each sequence.
             session_ids: (N,) int session index for each sequence; indexes the
-                session table (lookup session embedding; unused by the encoder).
+                session embedding (lookup; unused by the encoder).
             inference_params: optional mamba_ssm InferenceParams for O(1)-per-step
                 AR generation (each row caches its own conv/SSM state).
             **cond: optional extra conditioning inputs, threaded to embed()/readout().
@@ -423,10 +407,6 @@ def add_args(p):
     g.add_argument("--expand", type=int, default=2)
     g.add_argument("--mimo-rank", type=int, default=4, help="kernel requires >= 4")
     g.add_argument("--loss-start", type=int, default=50)
-    g.add_argument("--sess-emb-hidden-dim", type=int, default=128,
-                   help="hidden width of the session-embedding MLP")
-    g.add_argument("--sess-emb-dim", type=int, default=64,
-                   help="size of the learned per-session and per-parcel vectors")
 
 
 def model_kwargs(args, n_parcels, vocab_size, n_sessions):
@@ -442,8 +422,6 @@ def model_kwargs(args, n_parcels, vocab_size, n_sessions):
         mimo_rank=args.mimo_rank,
         is_outproj_norm=True,
         loss_start=args.loss_start,
-        sess_emb_hidden_dim=args.sess_emb_hidden_dim,
         session_embedding="lookup",
         n_sessions=n_sessions,
-        sess_emb_dim=args.sess_emb_dim,
     )

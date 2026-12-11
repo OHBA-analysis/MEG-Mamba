@@ -11,8 +11,8 @@ Preprint: [arXiv:2610.00746](https://arxiv.org/abs/2610.00746)
 </div>
 
 - **Mamba-3 (complex-valued SSM).** Each parcel's token stream is modelled independently by a shared Mamba-3 backbone.
-- **Conditioning: channel embedding + session embedding.** Two terms are added to the token embedding at the input: a learned per-parcel channel embedding and a session embedding produced by a small MLP.
-- **Two ways to get the session embedding.** In training, the MLP reads a learned vector per session and a learned vector per parcel (a lookup). For sessions that were never trained on, a small Mamba-3 *session encoder* reads 60 s of the session's own tokens instead; it is distilled from the trained lookup with the rest of the model frozen.
+- **Conditioning: channel embedding + session embedding.** Two learned vectors are added to the token embedding at the input: one per parcel and one per session.
+- **Two ways to get the session embedding.** In training it is a lookup: one learned vector per session. For sessions that were never trained on, a small Mamba-3 *session encoder* reads 60 s of the session's own tokens instead; it is distilled from the trained lookup with the rest of the model frozen.
 
 ```
 Inputs   tokens (N, L)    channel_ids (N,)    session_ids (N,)
@@ -21,8 +21,8 @@ Inputs   tokens (N, L)    channel_ids (N,)    session_ids (N,)
 Embed                                                  → (N, L, d_model)
          token_emb[tokens]                             token lookup
          + channel_emb[channel_ids]                    per-parcel lookup
-         + sess_emb_mlp([session_table[sid], session_parcel_emb[cid]])     trained model
-           or sess_emb_mlp(session_encoder(reference tokens (N, R)))       distilled model
+         + session_emb[session_ids]                    per-session lookup (trained model)
+           or session_proj(session_encoder(reference tokens (N, R)))       distilled model
 
 Backbone   × N_layers, pre-norm residual               → (N, L, d_model)
            h = h + Mamba3-MIMO( RMSNorm(h) )           complex-valued SSM (mimo_rank)
@@ -36,13 +36,13 @@ Head       logits = Linear( RMSNorm(h) )               → (N, L, V)
 |---|---|
 | n_parcels / vocab | 100 (Schaefer100) / 256 |
 | d_model / n_layers | 512 / 4 |
-| parameters | 12.26 M |
+| parameters | 12.43 M |
 | d_state / headdim / expand | 64 / 64 / 2 |
 | mimo_rank | 4  (kernel requires ≥4) |
 | seq_len / loss_start | 1000 (4 s) / 50 |
 | channel emb | per-parcel lookup, added to token-emb at input |
-| session emb | MLP (hidden 128) over a 64-number session vector and a 64-number parcel vector, added to token-emb |
-| session encoder | Mamba-3, width 64, 1 layer, mean over time of a 60 s (15,000-token) reference |
+| session emb | per-session lookup, added to token-emb at input |
+| session encoder | Mamba-3, width 64, 1 layer, mean over time of a 60 s (15,000-token) reference of one parcel, then a linear layer |
 | batch_size | channel-sequences/step (= kernel batch rows); 512 |
 | precision | bf16 AMP |
 | optimizer | AdamW (0.9, 0.95), weight_decay 0.01, grad_clip 1.0 |

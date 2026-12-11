@@ -4,11 +4,10 @@ The teacher is a trained run with the lookup session embedding. The student has 
 session-encoder embedding and the teacher's predictor: its token embedding, Mamba-3 stack
 and head are copied from the teacher and frozen.
 
-The teacher's session term of a session and parcel,
-``sess_emb_mlp([session vector, parcel vector])``, is split in two: its mean over
+The teacher's session vectors (``session_emb``) are split in two: their mean over
 sessions, which is added to the student's channel embedding, and the remainder, which the
-student's session encoder and session MLP are trained to give from ``--ref-len`` tokens of
-the same session and parcel (mean squared error).
+student's session encoder and its linear layer are trained to give from ``--ref-len``
+tokens of one parcel of the same session (mean squared error).
 
 Sessions the teacher never trained on (``unseen_sessions``) have no target and are not
 used. With ``--val window`` the teacher's window sessions are held out of the
@@ -81,30 +80,19 @@ class ReferenceDataset(Dataset):
                 "channel_id": channel, "session_id": session_id}
 
 
-def teacher_terms(teacher):
-    """The teacher's session term for every (session, parcel): (n_sessions, n_parcels, d_model)."""
-    table, parcel = teacher.session_table.weight, teacher.session_parcel_emb.weight
-    with torch.no_grad():
-        return torch.stack([
-            teacher.sess_emb_mlp(torch.cat([row.expand(len(parcel), -1), parcel], dim=-1))
-            for row in table])
-
-
-def build_student(teacher, config, parcel_mean, enc_d_model, enc_n_layers, enc_headdim):
-    """A session-encoder model with the teacher's predictor, frozen, and ``parcel_mean``
-    (n_parcels, d_model) added to its channel embedding. Returns ``(model, model kwargs)``."""
-    kwargs = {k: v for k, v in config.items()
-              if k not in ("model", "n_sessions", "sess_emb_dim")}
+def build_student(teacher, config, mean, enc_d_model, enc_n_layers, enc_headdim):
+    """A session-encoder model with the teacher's predictor, frozen, and ``mean``
+    (d_model,) added to its channel embedding. Returns ``(model, model kwargs)``."""
+    kwargs = {k: v for k, v in config.items() if k not in ("model", "n_sessions")}
     kwargs.update(session_embedding="encoder", enc_d_model=enc_d_model, enc_n_layers=enc_n_layers,
                   enc_headdim=enc_headdim)
     student = type(teacher)(**kwargs)
-    own = ("session_encoder.", "sess_emb_mlp.")
-    state = {k: v for k, v in teacher.state_dict().items()
-             if not k.startswith(("session_table.", "session_parcel_emb.", "sess_emb_mlp."))}
+    own = ("session_encoder.", "session_proj.")
+    state = {k: v for k, v in teacher.state_dict().items() if not k.startswith("session_emb.")}
     missing, unexpected = student.load_state_dict(state, strict=False)
     assert not unexpected and all(k.startswith(own) for k in missing), (missing, unexpected)
     with torch.no_grad():
-        student.channel_emb.weight += parcel_mean.to(student.channel_emb.weight)
+        student.channel_emb.weight += mean.to(student.channel_emb.weight)
     for name, p in student.named_parameters():
         p.requires_grad_(name.startswith(own))
     return student, kwargs
@@ -112,10 +100,10 @@ def build_student(teacher, config, parcel_mean, enc_d_model, enc_n_layers, enc_h
 
 def unexplained(student, batch, target, scale, amp_dtype):
     """Mean squared error of the student's session term against ``target`` (n_sessions,
-    n_parcels, d_model), as a fraction of ``scale``."""
+    d_model), as a fraction of ``scale``."""
     with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=amp_dtype is not None):
         term = student.session_term(student.session_encoder(batch["session_ref"]))
-    return (term.float() - target[batch["session_id"], batch["channel_id"]]).pow(2).mean() / scale
+    return (term.float() - target[batch["session_id"]]).pow(2).mean() / scale
 
 
 @torch.no_grad()
@@ -205,23 +193,23 @@ def main():
           f"sessions, validate on {len(val_pos)} | {len(unseen)} sessions unseen | "
           f"{args.ref_len}-token reference stretches")
 
-    # Targets: the teacher's session terms, minus their mean over the distillation's sessions.
+    # Targets: the teacher's session vectors, minus their mean over the distillation's sessions.
     teacher = load_model(teacher_dir / args.teacher_checkpoint, device)
-    term = teacher_terms(teacher).float()  # (n_sessions, C, d_model)
-    parcel_mean = term[train_ids].mean(dim=0)  # (C, d_model)
-    target = term - parcel_mean
+    term = teacher.session_emb.weight.detach().float()  # (n_sessions, d_model)
+    mean = term[train_ids].mean(dim=0)  # (d_model,)
+    target = term - mean
     scale = target[train_ids].pow(2).mean()
-    print(f"Session term: mean square {float(term[train_ids].pow(2).mean()):.4g}, of which "
-          f"{float(parcel_mean.pow(2).mean()):.4g} is the mean over sessions and {float(scale):.4g} the "
+    print(f"Session vectors: mean square {float(term[train_ids].pow(2).mean()):.4g}, of which "
+          f"{float(mean.pow(2).mean()):.4g} is the mean over sessions and {float(scale):.4g} the "
           f"rest (the target) | channel embedding {float(teacher.channel_emb.weight.detach().pow(2).mean()):.4g}")
 
-    student, model_kwargs = build_student(teacher, model_config, parcel_mean, args.enc_d_model,
+    student, model_kwargs = build_student(teacher, model_config, mean, args.enc_d_model,
                                           args.enc_n_layers, args.enc_headdim)
     student = student.to(device).train()
     del teacher
     trainable = [p for p in student.parameters() if p.requires_grad]
     print(f"Student: {sum(p.numel() for p in student.parameters()) / 1e6:.2f}M params, "
-          f"{sum(p.numel() for p in trainable) / 1e6:.3f}M trained (session encoder and session MLP)")
+          f"{sum(p.numel() for p in trainable) / 1e6:.3f}M trained (session encoder and its linear layer)")
 
     out = run_dir(args.model, args.run)
     out.mkdir(parents=True, exist_ok=True)
