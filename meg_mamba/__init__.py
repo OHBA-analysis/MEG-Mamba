@@ -2,10 +2,10 @@
 
 Modules:
     tokenizer  mu-law tokenize / detokenize
-    model      the model and ``load_model``
+    model      the model, its session encoder and their loaders
     data       token files, the session split and the training data loaders
     train      training (one GPU, or several on one node with torchrun)
-    distill    distil the trained session embedding into a session encoder
+    distill    train the session encoder of a trained model
     generate   autoregressive rollouts
     peft       LoRA / freezing helpers for fine-tuning
 """

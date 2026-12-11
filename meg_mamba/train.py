@@ -200,7 +200,7 @@ def main():
 
     # Model
     model = MEGMamba(n_parcels=tokens[0].shape[1], vocab_size=N_TOKENS, d_model=args.d_model,
-                     n_layers=args.n_layers, session_embedding="lookup", n_sessions=len(names)).to(device)
+                     n_layers=args.n_layers, n_sessions=len(names)).to(device)
     step_loss = BatchLoss(model)
     if distributed:
         step_loss = DistributedDataParallel(step_loss, device_ids=[device.index], broadcast_buffers=False)

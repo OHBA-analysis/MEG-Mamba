@@ -1,29 +1,20 @@
 """MEG-Mamba: an autoregressive model for tokenized MEG.
 
-Each channel is modelled independently by a shared Mamba-3 backbone.
+Each channel is modelled independently by a shared Mamba-3 backbone. Two vectors are
+added to the token embedding at the input: a learned **channel embedding** (one per
+parcel) and a **session embedding** (one per session).
 
-Two terms are added to the token embedding at the input:
-- a learned per-parcel **channel embedding**.
-- a **session embedding**: either (``session_embedding="lookup"``) a learned vector
-  per session, or (``session_embedding="encoder"``) a linear layer on the output of a
-  small Mamba-3 **session encoder** that reads a long reference stretch of the same
-  session and parcel and averages over time.
+    tokens (N, L)  +  channel_ids (N,)  +  session embedding (N, d_model)
+      → token_emb[tokens] + channel_emb[channel_ids] + session embedding   (N, L, d_model)
+      → [ Mamba-3 (MIMO) + SwiGLU FFN, RMSNorm, residual ] * n_layers      (N, L, d_model)
+      → final RMSNorm → Linear head                                        (N, L, V) logits
 
-The lookup model is the one that is trained (``train.py``). The encoder model is
-distilled from it (``distill.py``) and works on sessions that were never trained on.
-``load_model`` loads either from a run directory.
+The session embedding of a session the model was trained on is a learned vector
+(``session_emb``, indexed by ``session_ids``). For any other session, ``SessionEncoder``
+computes it from the session's own tokens; it is trained after the model
+(``distill.py``) to give the learned vectors.
 
-Pipeline:
-
-    tokens (N, L) int  +  channel_ids (N,)  +  session_ids (N,)
-      → token_emb(x) + channel_emb[cid] + session_emb[sid]               (N, L, d_model)
-        (encoder: session_proj(session_encoder(reference tokens (N, R))))
-      → [ Mamba-3 (MIMO) + SwiGLU FFN, RMSNorm, residual ] * N_layers      (N, L, d_model)
-      → final RMSNorm → shared Linear head  (N, L, V)
-
-Shapes:
-    input  tokens : (N, L) int64,   channel_ids/session_ids : (N,) int64
-    output logits : (N, L, V) float
+``load_model`` and ``load_session_encoder`` load the two from a run directory.
 """
 
 import json
@@ -133,31 +124,49 @@ _MAX_KERNEL_ELEMENTS = 2**30
 
 
 class SessionEncoder(nn.Module):
-    """Summary of a reference stretch of one channel's tokens.
+    """Session embedding of a session from its own tokens, for sessions the model was
+    not trained on.
 
-    tokens (N, R) int → token embedding → Mamba-3 + FFN stack → final RMSNorm
-    → mean over the positions after the first ``warmup`` → (N, d_model).
-    The rows are processed in groups small enough for the kernel.
+    tokens (N, R): R tokens of one parcel per row → token embedding → Mamba-3 + FFN
+    stack → RMSNorm → mean over the positions after the first ``warmup`` → Linear,
+    plus ``offset`` → (N, d_model): the session embedding for that parcel's sequences.
+
+    Args:
+        d_model: size of the session embedding (the model's ``d_model``).
+        width, n_layers, headdim: size of the encoder's own Mamba-3 stack.
     """
 
-    def __init__(self, vocab_size, d_model, n_layers, d_state, expand, headdim, mimo_rank,
-                 is_outproj_norm, warmup):
+    def __init__(self, vocab_size=256, d_model=512, width=64, n_layers=1, d_state=64, expand=2,
+                 headdim=32, mimo_rank=4, is_outproj_norm=True, warmup=50):
         super().__init__()
+        self.config = dict(
+            vocab_size=vocab_size, d_model=d_model, width=width, n_layers=n_layers, d_state=d_state,
+            expand=expand, headdim=headdim, mimo_rank=mimo_rank, is_outproj_norm=is_outproj_norm,
+            warmup=warmup)
         self.warmup = warmup
-        self.elements_per_token = expand * d_model * d_state / 8
-        self.token_emb = nn.Embedding(vocab_size, d_model)
+        self.elements_per_token = expand * width * d_state / 8
+        self.token_emb = nn.Embedding(vocab_size, width)
         self.mamba_norms, self.mamba_blocks, self.ffn_norms, self.ffns = _mamba_stack(
-            d_model, n_layers, d_state, expand, headdim, mimo_rank, is_outproj_norm)
-        self.final_norm = RMSNorm(d_model)
+            width, n_layers, d_state, expand, headdim, mimo_rank, is_outproj_norm)
+        self.final_norm = RMSNorm(width)
+        self.proj = nn.Linear(width, d_model)
+        # Mean of the model's learned session embeddings (set by distill.py).
+        self.register_buffer("offset", torch.zeros(d_model))
         with torch.no_grad():
             nn.init.normal_(self.token_emb.weight, mean=0.0, std=0.02)
+            nn.init.normal_(self.proj.weight, mean=0.0, std=0.02)
+            nn.init.zeros_(self.proj.bias)
         _scale_residual_exits(self.mamba_blocks, self.ffns)
 
     def forward(self, tokens):
+        """tokens (N, R) int → session embedding (N, d_model). With several stretches
+        of a session, average their embeddings."""
         if tokens.shape[1] <= self.warmup:
             raise ValueError(f"reference length ({tokens.shape[1]}) must be > {self.warmup}")
+        # The rows are processed in groups small enough for the kernel.
         rows = max(1, int(_MAX_KERNEL_ELEMENTS // (tokens.shape[1] * self.elements_per_token)))
-        return torch.cat([self._summary(t) for t in tokens.split(rows)])
+        summary = torch.cat([self._summary(t) for t in tokens.split(rows)])
+        return self.proj(summary).float() + self.offset
 
     def _summary(self, tokens):
         h = self.token_emb(tokens.long())
@@ -180,39 +189,23 @@ class MEGMamba(nn.Module):
         mimo_rank=4,
         is_outproj_norm=True,
         loss_start=50,
-        session_embedding="lookup",
         n_sessions=0,
-        enc_d_model=64,
-        enc_n_layers=1,
-        enc_headdim=32,
     ):
         super().__init__()
         self.config = dict(
             n_parcels=n_parcels, vocab_size=vocab_size, d_model=d_model, n_layers=n_layers,
             d_state=d_state, expand=expand, headdim=headdim, mimo_rank=mimo_rank,
-            is_outproj_norm=is_outproj_norm, loss_start=loss_start,
-            session_embedding=session_embedding, n_sessions=n_sessions,
-            enc_d_model=enc_d_model, enc_n_layers=enc_n_layers, enc_headdim=enc_headdim)
+            is_outproj_norm=is_outproj_norm, loss_start=loss_start, n_sessions=n_sessions)
         self.n_parcels = n_parcels
         self.vocab_size = vocab_size
         self.d_model = d_model
         self.n_layers = n_layers
         self.loss_start = loss_start
-        self.session_embedding = session_embedding
-
-        if session_embedding == "lookup":
-            if not n_sessions:
-                raise ValueError("n_sessions must be > 0 for the lookup session embedding.")
-            self.session_emb = nn.Embedding(n_sessions, d_model)
-        elif session_embedding == "encoder":
-            self.session_encoder = SessionEncoder(
-                vocab_size, enc_d_model, enc_n_layers, d_state, expand, enc_headdim, mimo_rank,
-                is_outproj_norm, warmup=loss_start)
-            self.session_proj = nn.Linear(enc_d_model, d_model)
-        else:
-            raise ValueError(f"unknown session_embedding {session_embedding!r}")
 
         # Embeddings
+        if not n_sessions:
+            raise ValueError("n_sessions must be > 0.")
+        self.session_emb = nn.Embedding(n_sessions, d_model)
         self.token_emb = nn.Embedding(vocab_size, d_model)
         self.channel_emb = nn.Embedding(n_parcels, d_model)
 
@@ -237,11 +230,7 @@ class MEGMamba(nn.Module):
             nn.init.normal_(self.token_emb.weight, mean=0.0, std=0.02)
             nn.init.normal_(self.channel_emb.weight, mean=0.0, std=0.02)
 
-            if self.session_embedding == "lookup":
-                nn.init.normal_(self.session_emb.weight, mean=0.0, std=0.02)
-            else:
-                nn.init.normal_(self.session_proj.weight, mean=0.0, std=0.02)
-                nn.init.zeros_(self.session_proj.bias)
+            nn.init.normal_(self.session_emb.weight, mean=0.0, std=0.02)
 
             # Small head init so initial predictions are near-uniform (CE ≈ logV).
             self.head.weight.mul_(scale)
@@ -271,30 +260,17 @@ class MEGMamba(nn.Module):
         model.pretrained_config = cfg
         return model.to(device) if device is not None else model
 
-    def embed(self, tokens, channel_ids, session_ids, **cond):
-        """Token embedding + additive channel/session conditioning → (N, L, d_model).
+    def embed(self, tokens, channel_ids, session_ids=None, session_embedding=None, **cond):
+        """Token embedding + channel embedding + session embedding → (N, L, d_model).
 
         Subclasses override to inject extra additive INPUT conditioning (e.g. a
         time-varying stimulus term). Unknown ``**cond`` kwargs are ignored here so
         forward() can thread them through uniformly.
         """
-        h = self.token_emb(tokens)  # (N, L, d_model)
-        # Additive channel + session conditioning, broadcast over L.
-        h = h + self.channel_emb(channel_ids).unsqueeze(1)
-        if self.session_embedding == "encoder":
-            term = cond.get("session_term")
-            if term is None:
-                term = self.session_term(self.session_encoder(cond["session_ref"]))
-            return h + term.unsqueeze(1)
-        return h + self.session_emb(session_ids).unsqueeze(1)
-
-    def session_term(self, summary):
-        """Session term (N, d_model) from session-encoder summaries (N, enc_d_model).
-
-        The mean of the summaries of several reference stretches (``session_encoder``
-        outputs) can be passed; give the result to forward() as ``session_term``.
-        """
-        return self.session_proj(summary)
+        h = self.token_emb(tokens) + self.channel_emb(channel_ids).unsqueeze(1)
+        if session_embedding is None:
+            session_embedding = self.session_emb(session_ids)
+        return h + session_embedding.unsqueeze(1)
 
     def backbone(self, h, inference_params=None):
         """Mamba-3 (MIMO) + SwiGLU FFN stack, pre-norm residual → (N, L, d_model)."""
@@ -309,32 +285,25 @@ class MEGMamba(nn.Module):
         """
         return self.head(self.final_norm(h))
 
-    def forward(
-        self,
-        tokens,
-        channel_ids,
-        session_ids,
-        inference_params=None,
-        **cond,
-    ):
+    def forward(self, tokens, channel_ids, session_ids=None, session_embedding=None,
+                inference_params=None, **cond):
         """
         Args:
             tokens: (N, L) int tokens in [0, vocab_size) — N channel-sequences.
-            channel_ids: (N,) int parcel index for each sequence.
-            session_ids: (N,) int session index for each sequence; indexes the
-                session embedding (lookup; unused by the encoder).
+            channel_ids: (N,) int parcel index of each sequence.
+            session_ids: (N,) int session index of each sequence, for a session the
+                model was trained on.
+            session_embedding: (N, d_model) session embedding of each sequence, used
+                instead of ``session_ids`` (e.g. from ``SessionEncoder``).
             inference_params: optional mamba_ssm InferenceParams for O(1)-per-step
                 AR generation (each row caches its own conv/SSM state).
-            **cond: optional extra conditioning inputs, threaded to embed()/readout().
-                Encoder session embedding: ``session_ref`` (N, R) int reference tokens
-                of each row's session and parcel, or ``session_term`` (N, d_model)
-                computed from them beforehand (``session_term()``). Subclasses
-                consume others.
+            **cond: extra conditioning inputs for subclasses, threaded to
+                embed()/readout().
 
         Returns:
             logits: (N, L, V) next-step token logits.
         """
-        h = self.embed(tokens, channel_ids, session_ids, **cond)
+        h = self.embed(tokens, channel_ids, session_ids, session_embedding, **cond)
         h = self.backbone(h, inference_params=inference_params)
         return self.readout(h, **cond)
 
@@ -388,8 +357,7 @@ class MEGMamba(nn.Module):
 
     def batch_loss(self, batch):
         """Loss and metrics for a device batch from the data loader."""
-        cond = {"session_ref": batch["session_ref"]} if "session_ref" in batch else {}
-        logits = self(batch["input_seq"], batch["channel_id"], session_ids=batch["session_id"], **cond)
+        logits = self(batch["input_seq"], batch["channel_id"], batch["session_id"])
         return self.loss_from_output(logits, batch["target_seq"])
 
 
@@ -408,3 +376,13 @@ def load_model(checkpoint, device="cpu"):
             raise RuntimeError(f"{checkpoint} was trained with mamba_ssm {trained_with}, "
                                f"but mamba_ssm {mamba_ssm.__version__} is installed")
     return MEGMamba.from_pretrained(checkpoint.parent, checkpoint=checkpoint.name, device=device).eval()
+
+
+def load_session_encoder(run_dir, device="cpu"):
+    """Load the session encoder of a run directory (``session_encoder.pt`` and
+    ``session_encoder_config.json``, written by ``distill.py``)."""
+    run_dir = Path(run_dir)
+    config = json.loads((run_dir / "session_encoder_config.json").read_text())
+    encoder = SessionEncoder(**config["encoder"])
+    encoder.load_state_dict(torch.load(run_dir / "session_encoder.pt", map_location="cpu", weights_only=True))
+    return encoder.to(device).eval()

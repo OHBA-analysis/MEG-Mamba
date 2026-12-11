@@ -53,12 +53,12 @@ def tokenize(data, standardize=True):
     return np.digitize(data, BIN_EDGES).astype(np.uint8)
 
 
-def detokenize(tokens, sample=False, seed=None):
+def detokenize(tokens, sample=True, seed=None):
     """Turn tokens back into a continuous recording, in standard deviations.
 
     Args:
         tokens: integer array of tokens, any shape.
-        sample: draw each value uniformly within its token's bin instead of using the
+        sample: draw each value uniformly within its token's bin. If False, use the
             bin centre. Tokens 0 and 255 give -5 and +5 either way.
         seed: seed for the draws.
 

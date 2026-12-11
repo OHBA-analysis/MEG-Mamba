@@ -10,21 +10,18 @@ Preprint: [arXiv:2610.00746](https://arxiv.org/abs/2610.00746)
     <img src="images/meg-mamba.jpg" width="75%">
 </div>
 
-- **Mamba-3 (complex-valued SSM).** Each parcel's token stream is modelled independently by a shared Mamba-3 backbone.
-- **Conditioning: channel embedding + session embedding.** Two learned vectors are added to the token embedding at the input: one per parcel and one per session.
-- **Two ways to get the session embedding.** In training it is a lookup: one learned vector per session. For sessions that were never trained on, a small Mamba-3 *session encoder* reads 60 s of the session's own tokens instead; it is distilled from the trained lookup with the rest of the model frozen.
+MEG-Mamba predicts the next token of one parcel's time course. Every parcel is modelled independently by the same network, a Mamba-3 (complex-valued state-space) stack. Two vectors added to the token embedding tell the network which parcel and which session it is looking at: a **channel embedding** and a **session embedding**.
 
 ```
-Inputs   tokens (N, L)    channel_ids (N,)    session_ids (N,)
+Inputs   tokens (N, L)    channel_ids (N,)    session embedding (N, d_model)
          N channel-sequences — one parcel's token stream each
 
 Embed                                                  → (N, L, d_model)
-         token_emb[tokens]                             token lookup
-         + channel_emb[channel_ids]                    per-parcel lookup
-         + session_emb[session_ids]                    per-session lookup (trained model)
-           or session_proj(session_encoder(reference tokens (N, R)))       distilled model
+         token_emb[tokens]                             one vector per token
+         + channel_emb[channel_ids]                    one learned vector per parcel
+         + session embedding                           one vector per session
 
-Backbone   × N_layers, pre-norm residual               → (N, L, d_model)
+Backbone   × n_layers, pre-norm residual               → (N, L, d_model)
            h = h + Mamba3-MIMO( RMSNorm(h) )           complex-valued SSM (mimo_rank)
            h = h + SwiGLU-FFN(  RMSNorm(h) )           gated FFN, d_ff ≈ 4·d_model/3
 
@@ -40,14 +37,30 @@ Head       logits = Linear( RMSNorm(h) )               → (N, L, V)
 | d_state / headdim / expand | 64 / 64 / 2 |
 | mimo_rank | 4  (kernel requires ≥4) |
 | seq_len / loss_start | 1000 (4 s) / 50 |
-| channel emb | per-parcel lookup, added to token-emb at input |
-| session emb | per-session lookup, added to token-emb at input |
-| session encoder | Mamba-3, width 64, 1 layer, mean over time of a 60 s (15,000-token) reference of one parcel, then a linear layer |
 | batch_size | channel-sequences/step (= kernel batch rows); 512 |
 | precision | bf16 AMP |
 | optimizer | AdamW (0.9, 0.95), weight_decay 0.01, grad_clip 1.0 |
 | LR schedule | warmup 2000 steps → constant 1e-4 → cosine to zero over the last epoch |
-| training | 3 epochs, ~4.3 h on 2× NVIDIA GH200; distillation ~1.9 h on 1× GH200 |
+| training | 3 epochs, ~4.3 h on 2× NVIDIA GH200 |
+
+### Session embedding
+
+The session embedding is one `d_model` vector per session.
+
+- **Sessions in the training data:** the vector is learned with the model (`session_emb`, one row per session).
+- **Any other session:** a small **session encoder** computes the vector from the session's own data. It reads 60 s (15,000 tokens) of one parcel and returns the session embedding for that parcel's sequences. It is trained after the model, to reproduce the learned vectors of the training sessions; the model is not changed.
+
+```
+Session encoder   reference tokens (N, R) → session embedding (N, d_model)
+                  token_emb → 1 × [ Mamba-3 + FFN ] (width 64) → RMSNorm → mean over time → Linear
+```
+
+| Setting | Value |
+|---|---|
+| width / n_layers / headdim | 64 / 1 / 32 |
+| parameters | 0.13 M |
+| reference | 15,000 tokens (60 s) of one parcel; several stretches of a session are averaged |
+| training | mean squared error to the learned session embeddings, 15,000 steps of 256 (session, parcel) pairs, AdamW, LR 3e-4 with 500 warmup steps then cosine to zero, ~1.9 h on 1× GH200 |
 
 ## Setup
 
@@ -72,8 +85,7 @@ from meg_mamba import tokenize, detokenize
 tokens = tokenize(data)                 # (n_samples, n_parcels) float → uint8
 np.save("tokens/sub-01.npy", tokens)
 
-data = detokenize(tokens)               # tokens → standard deviations (bin centres)
-data = detokenize(tokens, sample=True)  # or a uniform draw within each bin
+data = detokenize(tokens)               # tokens → float, in standard deviations
 ```
 
 ## Data
@@ -84,8 +96,8 @@ The sessions are split three ways:
 
 | Sessions | Use |
 |---|---|
-| unseen | never trained on or validated: the test set, rolled out with the session encoder |
-| window | trained on, except one 64 s window each, which is the validation set and what the trained model is rolled out on |
+| unseen | never trained on or validated: the test set. Their session embedding comes from the session encoder |
+| window | trained on, except one 64 s window each. Those windows are the validation set |
 | the rest | trained on in full |
 
 By default 10% of the sessions are unseen and another 10% are window sessions, drawn at random from `--seed`. To choose them, pass `--split` a JSON file with the lists `unseen` and `window` of session names.
@@ -95,15 +107,15 @@ The released model is trained on [Cam-CAN](https://cam-can.mrc-cbu.cam.ac.uk/dat
 ## Training and generation
 
 ```bash
-# 1. Train (the defaults are the released recipe); rerun the same command to resume
+# 1. Train the model (the defaults are the released recipe); rerun the same command to resume
 python -m meg_mamba.train --data tokens/ --out runs/meg-mamba
 
-# 2. Distil the trained session embedding into a session encoder
-python -m meg_mamba.distill --teacher runs/meg-mamba --out runs/meg-mamba-encoder
+# 2. Train its session encoder
+python -m meg_mamba.distill --run runs/meg-mamba
 
-# 3. Generate rollouts: the trained model on its window sessions, the distilled model on the unseen sessions
-python -m meg_mamba.generate --run runs/meg-mamba --checkpoint snapshot_e3.pt --out rollouts/trained
-python -m meg_mamba.generate --run runs/meg-mamba-encoder --checkpoint distilled.pt --unseen --out rollouts/unseen
+# 3. Generate rollouts: on the held-out windows of the window sessions, and on the unseen sessions
+python -m meg_mamba.generate --run runs/meg-mamba --out rollouts/window
+python -m meg_mamba.generate --run runs/meg-mamba --unseen --out rollouts/unseen
 ```
 
 Multi-GPU training on one node (`--batch-size` is the global batch, split evenly between the GPUs):
@@ -112,12 +124,20 @@ Multi-GPU training on one node (`--batch-size` is the global batch, split evenly
 torchrun --standalone --nproc_per_node=2 -m meg_mamba.train -- --data tokens/ --out runs/meg-mamba
 ```
 
-A run directory holds `model_config.json`, `training_config.json` (the arguments, the session names and the split), `metrics.json` and the checkpoints. To use a model:
+A run directory holds the model (`model_config.json`, `latest.pt` and one `snapshot_e<N>.pt` per epoch), its session encoder (`session_encoder_config.json`, `session_encoder.pt`), `training_config.json` (the arguments, the session names and the split) and the metrics. To use them:
 
 ```python
-from meg_mamba.model import load_model
+from meg_mamba.model import load_model, load_session_encoder
 
-model = load_model("runs/meg-mamba-encoder/distilled.pt", device="cuda")
+model = load_model("runs/meg-mamba/latest.pt", device="cuda")
+encoder = load_session_encoder("runs/meg-mamba", device="cuda")
+
+# A session from the training data: its index in the sorted session names
+logits = model(tokens, channel_ids, session_ids)
+
+# Any other session: reference (n_parcels, 15000) tokens of the session, one row per parcel
+session_embedding = encoder(reference)                # (n_parcels, d_model)
+logits = model(tokens, channel_ids, session_embedding=session_embedding[channel_ids])
 ```
 
 Each rollout file `<session>_gen.npz` holds the `generated` and `real` tokens of the session's rollout window, `(16000, n_parcels)`: a 4 s prompt of real tokens followed by 60 s. `generated` starts with the prompt.
@@ -147,11 +167,11 @@ Practical constraints for the Mamba-3 MIMO kernels (TileLang) on A100 (sm_80), L
 ```
 meg_mamba/
   tokenizer.py             # mu-law tokenize / detokenize
-  model.py                 # MEGMamba, load_model()
+  model.py                 # MEGMamba, SessionEncoder, load_model(), load_session_encoder()
   data.py                  # token files, the session split, data loaders
   train.py                 # training on one or several GPUs
-  distill.py               # distil the trained session embedding into a session encoder
-  generate.py              # rollouts: window sessions, or unseen sessions with the session encoder
+  distill.py               # train the session encoder of a trained model
+  generate.py              # rollouts: window sessions, or unseen sessions via the session encoder
   peft.py                  # LoRA / freezing helpers for fine-tuning
 envs/                      # install_mamba3.sh + mamba3_requirements.txt (mamba3)
 ```

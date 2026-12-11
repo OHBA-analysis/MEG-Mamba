@@ -1,25 +1,20 @@
-"""Distil the trained session embedding into a session encoder.
+"""Train the session encoder.
 
-The teacher is a trained run (``train.py``), which has one learned vector per session.
-The student has a session encoder instead and the teacher's predictor: its token
-embedding, Mamba-3 stack and head are copied from the teacher and frozen.
+A trained model (``train.py``) has one learned session embedding per session it was
+trained on. The session encoder gives the session embedding of any session from
+``--ref-len`` tokens of one of its parcels. Here it is trained to reproduce the model's
+learned embeddings (mean squared error). The model itself is not changed.
 
-The teacher's session vectors are split in two: their mean over sessions, which is added
-to the student's channel embedding, and the remainder, which the student's session
-encoder and its linear layer are trained to give from ``--ref-len`` tokens of one parcel
-of the same session (mean squared error).
+The model's unseen sessions have no learned embedding and are not used. Its window
+sessions are held out and validate the encoder.
 
-The teacher's unseen sessions have no vector and are not used. Its window sessions are
-held out of the distillation and validate it.
-
-Writes to ``--out``: ``model_config.json``, ``training_config.json`` (with the teacher's
-sessions and split, so ``generate.py`` rolls the student out on the teacher's window
-sessions, or on its unseen sessions with ``--unseen``), ``metrics.json`` and
-``distilled.pt``.
+Writes to the run directory: ``session_encoder.pt``, ``session_encoder_config.json`` and
+``session_encoder_metrics.json``. ``generate.py --unseen`` then rolls the model out on
+its unseen sessions.
 
 Example:
 
-    python -m meg_mamba.distill --teacher runs/meg-mamba --out runs/meg-mamba-encoder
+    python -m meg_mamba.distill --run runs/meg-mamba
 """
 
 import argparse
@@ -34,7 +29,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 
 from .data import free_stretches, load_tokens, rollout_window
-from .model import MEGMamba, load_model
+from .model import SessionEncoder, load_model
 from .train import BETAS, GRAD_CLIP, LOG_EVERY, WEIGHT_DECAY, get_lr
 
 VAL_EVERY = 500
@@ -74,51 +69,33 @@ class ReferenceDataset(Dataset):
                 break
             k -= n
         ref = self.tokens[i][first + k:first + k + self.ref_len, channel]
-        return {"session_ref": torch.from_numpy(np.ascontiguousarray(ref)),
-                "channel_id": channel, "session_id": session_id}
+        return {"reference": torch.from_numpy(np.ascontiguousarray(ref)), "session_id": session_id}
 
 
-def build_student(teacher, mean):
-    """A session-encoder model with the teacher's predictor, frozen, and ``mean``
-    (d_model,) added to its channel embedding."""
-    config = {k: v for k, v in teacher.config.items() if k != "n_sessions"}
-    student = MEGMamba(**{**config, "session_embedding": "encoder"})
-    own = ("session_encoder.", "session_proj.")
-    state = {k: v for k, v in teacher.state_dict().items() if not k.startswith("session_emb.")}
-    missing, unexpected = student.load_state_dict(state, strict=False)
-    assert not unexpected and all(k.startswith(own) for k in missing), (missing, unexpected)
-    with torch.no_grad():
-        student.channel_emb.weight += mean.to(student.channel_emb.weight)
-    for name, p in student.named_parameters():
-        p.requires_grad_(name.startswith(own))
-    return student
-
-
-def unexplained(student, batch, target, scale):
-    """Mean squared error of the student's session embedding against ``target``
-    (n_sessions, d_model), as a fraction of ``scale``."""
+def unexplained(encoder, batch, target, scale):
+    """Mean squared error of the encoder's session embeddings against the learned ones,
+    ``target`` (n_sessions, d_model), as a fraction of ``scale``."""
     with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-        term = student.session_term(student.session_encoder(batch["session_ref"]))
-    return (term.float() - target[batch["session_id"]]).pow(2).mean() / scale
+        embedding = encoder(batch["reference"])
+    return (embedding - target[batch["session_id"]]).pow(2).mean() / scale
 
 
 @torch.no_grad()
-def evaluate(student, loader, target, scale, device):
-    student.eval()
+def evaluate(encoder, loader, target, scale, device):
+    encoder.eval()
     total, n = 0.0, 0
     for batch in loader:
         batch = {k: v.to(device) for k, v in batch.items()}
-        total += float(unexplained(student, batch, target, scale)) * len(batch["channel_id"])
-        n += len(batch["channel_id"])
-    student.train()
+        total += float(unexplained(encoder, batch, target, scale)) * len(batch["session_id"])
+        n += len(batch["session_id"])
+    encoder.train()
     return total / n
 
 
 def main():
-    p = argparse.ArgumentParser(description="Distil the trained session embedding into a session encoder.")
-    p.add_argument("--teacher", required=True, help="run directory of train.py")
-    p.add_argument("--teacher-checkpoint", default="latest.pt")
-    p.add_argument("--out", required=True, help="run directory to write to")
+    p = argparse.ArgumentParser(description="Train the session encoder of a trained model.")
+    p.add_argument("--run", required=True, help="run directory of train.py")
+    p.add_argument("--checkpoint", default="latest.pt", help="checkpoint of the model in the run directory")
     p.add_argument("--ref-len", type=int, default=15000,
                    help="tokens the session encoder reads (60 s at 250 Hz; a multiple of 8)")
     p.add_argument("--batch-size", type=int, default=256, help="(session, parcel) pairs per step")
@@ -135,11 +112,11 @@ def main():
     torch.manual_seed(args.seed)
     device = torch.device("cuda")
 
-    teacher_dir = Path(args.teacher)
-    config = json.loads((teacher_dir / "training_config.json").read_text())
+    run = Path(args.run)
+    config = json.loads((run / "training_config.json").read_text())
     index = {name: i for i, name in enumerate(config["sessions"])}
 
-    # Sessions the teacher trained on: its window sessions validate, the rest train.
+    # Sessions the model trained on: its window sessions validate, the rest train.
     trained = [name for name in config["sessions"] if name not in set(config["unseen"])]
     tokens = load_tokens(config["data"], trained)
     session_ids = [index[name] for name in trained]
@@ -158,34 +135,33 @@ def main():
     train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, drop_last=True)
     val_loader = DataLoader(subset(val_pos, ref_random=False), batch_size=args.batch_size)
     train_ids = torch.tensor([s for _, s, _ in train_ds.sessions], device=device)
-    print(f"Teacher: {teacher_dir} ({args.teacher_checkpoint}) | distil on {len(train_ds.sessions)} "
-          f"sessions, validate on {len(val_pos)} | {len(config['unseen'])} sessions unseen | "
+    print(f"Model: {run} ({args.checkpoint}) | train on {len(train_ds.sessions)} sessions, validate "
+          f"on {len(val_pos)} | {len(config['unseen'])} sessions unseen | "
           f"{args.ref_len}-token reference stretches")
 
-    # Targets: the teacher's session vectors, minus their mean over the distillation's sessions.
-    teacher = load_model(teacher_dir / args.teacher_checkpoint, device)
-    vectors = teacher.session_emb.weight.detach().float()  # (n_sessions, d_model)
-    mean = vectors[train_ids].mean(dim=0)  # (d_model,)
-    target = vectors - mean
-    scale = target[train_ids].pow(2).mean()
-    print(f"Session vectors: mean square {float(vectors[train_ids].pow(2).mean()):.4g}, of which "
-          f"{float(mean.pow(2).mean()):.4g} is the mean over sessions and {float(scale):.4g} the "
-          f"rest (the target) | channel embedding {float(teacher.channel_emb.weight.detach().pow(2).mean()):.4g}")
+    # Targets: the model's learned session embeddings. The encoder's offset is their mean
+    # over the training sessions, and ``scale`` their mean square about it.
+    model = load_model(run / args.checkpoint, device)
+    target = model.session_emb.weight.detach().float()  # (n_sessions, d_model)
+    mean = target[train_ids].mean(dim=0)  # (d_model,)
+    scale = (target[train_ids] - mean).pow(2).mean()
+    print(f"Session embeddings: mean square {float(target[train_ids].pow(2).mean()):.4g}, of which "
+          f"{float(mean.pow(2).mean()):.4g} is their mean and {float(scale):.4g} the rest | "
+          f"channel embedding {float(model.channel_emb.weight.detach().pow(2).mean()):.4g}")
 
-    student = build_student(teacher, mean).to(device).train()
-    del teacher
-    trainable = [p for p in student.parameters() if p.requires_grad]
-    print(f"Student: {sum(p.numel() for p in student.parameters()) / 1e6:.2f}M params, "
-          f"{sum(p.numel() for p in trainable) / 1e6:.3f}M trained (session encoder and its linear layer)")
+    encoder = SessionEncoder(
+        vocab_size=model.vocab_size, d_model=model.d_model, warmup=model.loss_start,
+        **{k: model.config[k] for k in ("d_state", "expand", "mimo_rank", "is_outproj_norm")})
+    encoder.offset.copy_(mean)
+    encoder = encoder.to(device).train()
+    del model
+    print(f"Session encoder: {sum(p.numel() for p in encoder.parameters()) / 1e6:.3f}M params")
 
-    out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
-    (out / "model_config.json").write_text(json.dumps(student.config, indent=2))
-    record = {**vars(args), **{k: config[k] for k in ("data", "sessions", "unseen", "window", "window_len")},
-              "mamba_ssm": mamba_ssm.__version__}
-    (out / "training_config.json").write_text(json.dumps(record, indent=2))
+    record = {"encoder": encoder.config, **vars(args), "mamba_ssm": mamba_ssm.__version__}
+    (run / "session_encoder_config.json").write_text(json.dumps(record, indent=2))
 
-    optimizer = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=WEIGHT_DECAY, betas=BETAS)
+    params = list(encoder.parameters())
+    optimizer = torch.optim.AdamW(params, lr=args.lr, weight_decay=WEIGHT_DECAY, betas=BETAS)
 
     def batches():
         while True:
@@ -199,10 +175,10 @@ def main():
         for g in optimizer.param_groups:
             g["lr"] = lr
         batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
-        loss = unexplained(student, batch, target, scale)
+        loss = unexplained(encoder, batch, target, scale)
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
-        gnorm = torch.nn.utils.clip_grad_norm_(trainable, GRAD_CLIP)
+        gnorm = torch.nn.utils.clip_grad_norm_(params, GRAD_CLIP)
         optimizer.step()
         run_loss += loss.item()
 
@@ -211,16 +187,16 @@ def main():
                   f"gnorm {float(gnorm):.2f} {(time.time() - t0) / step:.3f} s/step", flush=True)
             run_loss = 0.0
         if step % VAL_EVERY == 0 or step == args.steps:
-            val = evaluate(student, val_loader, target, scale, device)
+            val = evaluate(encoder, val_loader, target, scale, device)
             print(f"== step {step}: validation unexplained {val:.4f} "
                   f"(peak {torch.cuda.max_memory_allocated() / 1e9:.1f} GB) ==", flush=True)
             metrics.append({"step": step, "train": loss.item(), "val": val})
-            (out / "metrics.json").write_text(json.dumps(metrics, indent=2))
+            (run / "session_encoder_metrics.json").write_text(json.dumps(metrics, indent=2))
 
-    tmp = out / "distilled.pt.tmp"
-    torch.save({"model": student.state_dict(), "step": args.steps}, tmp)
-    tmp.replace(out / "distilled.pt")
-    print(f"Done — {out / 'distilled.pt'}")
+    tmp = run / "session_encoder.pt.tmp"
+    torch.save(encoder.state_dict(), tmp)
+    tmp.replace(run / "session_encoder.pt")
+    print(f"Done — {run / 'session_encoder.pt'}")
 
 
 if __name__ == "__main__":
