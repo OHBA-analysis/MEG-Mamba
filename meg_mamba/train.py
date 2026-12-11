@@ -126,7 +126,7 @@ def parse_args():
     if sys.argv[1:2] == ["--"]:
         del sys.argv[1]
     p = argparse.ArgumentParser(description="Train MEG-Mamba.")
-    p.add_argument("--data", required=True, help="directory of <session>.npy token files")
+    p.add_argument("--data", required=True, help="directory of <session>.npy or <session>.h5 token files")
     p.add_argument("--out", required=True, help="run directory to write to")
     p.add_argument("--split", default=None,
                    help="JSON file with the lists 'unseen' and 'window' of session names "

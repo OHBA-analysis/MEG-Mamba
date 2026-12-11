@@ -25,7 +25,7 @@ import numpy as np
 import torch
 from mamba_ssm.utils.generation import InferenceParams
 
-from .data import free_stretches, rollout_window
+from .data import free_stretches, read_tokens, rollout_window
 from .model import load_model
 
 
@@ -159,7 +159,7 @@ def main():
             continue
         done, contexts, reals, terms, n_ref = [], [], [], [], []
         for name in names[i:i + args.session_batch]:
-            tokens = np.load(data_dir / f"{name}.npy")  # (T, C)
+            tokens = read_tokens(data_dir, name)  # (T, C)
             window = rollout_window(len(tokens), window_len, index[name])
             if window is None:
                 print(f"  skip {name} ({len(tokens)} tokens < {window_len})")

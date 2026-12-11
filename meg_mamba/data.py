@@ -1,8 +1,9 @@
 """Token files, the session split and the training data loaders.
 
-A dataset is a directory with one ``<session>.npy`` file per session: an integer array
-of tokens, ``(n_samples, n_parcels)`` (``tokenizer.tokenize``). Sessions are numbered in
-the order of their sorted names.
+A dataset is a directory with one file of tokens per session, ``(n_samples, n_parcels)``
+integers (``tokenizer.tokenize``): either ``<session>.npy``, or ``<session>.h5`` with the
+array in a dataset called ``tokens``. Sessions are numbered in the order of their sorted
+names.
 
 The split names two groups of sessions:
 
@@ -20,6 +21,7 @@ integer ``channel_id`` and the integer ``session_id``.
 import json
 from pathlib import Path
 
+import h5py
 import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset, DistributedSampler, Subset
@@ -27,16 +29,28 @@ from torch.utils.data import DataLoader, Dataset, DistributedSampler, Subset
 
 def list_sessions(data_dir):
     """Sorted session names of a token directory."""
-    names = sorted(f.stem for f in Path(data_dir).glob("*.npy"))
+    names = sorted(f.stem for f in Path(data_dir).iterdir() if f.suffix in (".npy", ".h5"))
     if not names:
-        raise SystemExit(f"no .npy token files in {data_dir}")
+        raise SystemExit(f"no .npy or .h5 token files in {data_dir}")
+    if len(set(names)) < len(names):
+        raise SystemExit(f"{data_dir}: a session has both a .npy and a .h5 file")
     return names
+
+
+def read_tokens(data_dir, name):
+    """Tokens of session ``name``, (n_samples, n_parcels): ``<name>.npy``, or the
+    ``tokens`` dataset of ``<name>.h5``."""
+    path = Path(data_dir) / f"{name}.npy"
+    if path.exists():
+        return np.load(path)
+    with h5py.File(path.with_suffix(".h5"), "r") as h:
+        return h["tokens"][:]
 
 
 def load_tokens(data_dir, names):
     """Load the tokens of the sessions ``names`` into RAM: a list of (n_samples,
     n_parcels) uint8 arrays."""
-    store = [np.ascontiguousarray(np.load(Path(data_dir) / f"{n}.npy"), dtype=np.uint8) for n in names]
+    store = [np.ascontiguousarray(read_tokens(data_dir, n), dtype=np.uint8) for n in names]
     print(f"Loaded {len(store)} sessions ({sum(t.size for t in store) / 1e9:.1f} GB of tokens)")
     return store
 

@@ -78,7 +78,7 @@ data = detokenize(tokens, sample=True)  # or a uniform draw within each bin
 
 ## Data
 
-A dataset is a directory with one `<session>.npy` file of tokens per session, `(n_samples, n_parcels)`. Every session must have the same parcels in the same order.
+A dataset is a directory with one file of tokens per session, `(n_samples, n_parcels)`: either `<session>.npy`, or `<session>.h5` with the array in a dataset called `tokens`. Every session must have the same parcels in the same order.
 
 The sessions are split three ways:
 
