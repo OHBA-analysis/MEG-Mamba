@@ -140,6 +140,8 @@ def main():
     data_dir = Path(args.data or config["data"])
     window_len = config["window_len"]
     n_generate = window_len - args.n_context
+    if n_generate < 1:
+        raise SystemExit(f"--n-context ({args.n_context}) must be less than the rollout window ({window_len}).")
     index = {name: i for i, name in enumerate(config["sessions"])}
 
     device = torch.device("cuda")
@@ -168,6 +170,8 @@ def main():
         done, contexts, reals, embeddings, n_ref = [], [], [], [], []
         for name in names[i:i + args.session_batch]:
             tokens = read_tokens(data_dir, name)  # (T, C)
+            if tokens.shape[1] != C:
+                raise SystemExit(f"{name} has {tokens.shape[1]} parcels, the model {C}.")
             window = rollout_window(len(tokens), window_len, index[name])
             if window is None:
                 print(f"  skip {name} ({len(tokens)} tokens < {window_len})")

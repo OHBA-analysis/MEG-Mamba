@@ -8,8 +8,8 @@ learned embeddings (mean squared error). The model itself is not changed.
 The model's test sessions have no learned embedding and are not used. Its validation
 sessions are held out and validate the encoder.
 
-Writes to the run directory: ``session_encoder.pt``, ``session_encoder_config.json`` and
-``session_encoder_metrics.json``. ``generate.py --test`` then rolls the model out on
+Writes to the run directory: ``session_encoder_metrics.json`` as it trains, then
+``session_encoder.pt`` and ``session_encoder_config.json`` at the end. ``generate.py --test`` then rolls the model out on
 its test sessions.
 
 Example:
@@ -96,6 +96,7 @@ def main():
     p = argparse.ArgumentParser(description="Train the session encoder of a trained model.")
     p.add_argument("--run", required=True, help="run directory of train.py")
     p.add_argument("--checkpoint", default="latest.pt", help="checkpoint of the model in the run directory")
+    p.add_argument("--data", default=None, help="directory of token files (default: the run's)")
     p.add_argument("--ref-len", type=int, default=15000,
                    help="tokens the session encoder reads (60 s at 250 Hz; a multiple of 8)")
     p.add_argument("--batch-size", type=int, default=256, help="(session, parcel) pairs per step")
@@ -118,7 +119,7 @@ def main():
 
     # Sessions the model trained on: its validation sessions validate, the rest train.
     trained = [name for name in config["sessions"] if name not in set(config["test"])]
-    tokens = load_tokens(config["data"], trained)
+    tokens = load_tokens(args.data or config["data"], trained)
     session_ids = [index[name] for name in trained]
     spans = {i: rollout_window(len(tokens[i]), config["window_len"], index[name])
              for i, name in enumerate(trained) if name in set(config["validation"])}
@@ -157,9 +158,6 @@ def main():
     del model
     print(f"Session encoder: {sum(p.numel() for p in encoder.parameters()) / 1e6:.3f}M params")
 
-    record = {"encoder": encoder.config, **vars(args), "mamba_ssm": mamba_ssm.__version__}
-    (run / "session_encoder_config.json").write_text(json.dumps(record, indent=2))
-
     params = list(encoder.parameters())
     optimizer = torch.optim.AdamW(params, lr=args.lr, weight_decay=WEIGHT_DECAY, betas=BETAS)
 
@@ -193,9 +191,11 @@ def main():
             metrics.append({"step": step, "train": loss.item(), "val": val})
             (run / "session_encoder_metrics.json").write_text(json.dumps(metrics, indent=2))
 
+    record = {"encoder": encoder.config, **vars(args), "mamba_ssm": mamba_ssm.__version__}
     tmp = run / "session_encoder.pt.tmp"
     torch.save(encoder.state_dict(), tmp)
     tmp.replace(run / "session_encoder.pt")
+    (run / "session_encoder_config.json").write_text(json.dumps(record, indent=2))
     print(f"Done — {run / 'session_encoder.pt'}")
 
 

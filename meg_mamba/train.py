@@ -151,6 +151,7 @@ def parse_args():
 
 def main():
     args = parse_args()
+    args.data = str(Path(args.data).resolve())
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -175,11 +176,21 @@ def main():
 
     if args.seq_len % 8 != 0:
         raise SystemExit(f"--seq-len ({args.seq_len}) must be a multiple of 8 (Mamba-3 MIMO kernel).")
+    if args.window_len <= args.seq_len:
+        raise SystemExit(f"--window-len ({args.window_len}) must be greater than --seq-len ({args.seq_len}).")
 
     # Sessions and split
     names = list_sessions(args.data)
     index = {name: i for i, name in enumerate(names)}
     split = load_split(args.split, names) if args.split else draw_split(names, args.seed)
+    held_out = {"sessions": names, "test": split["test"], "validation": split["validation"],
+                "window_len": args.window_len}
+    if (out / "latest.pt").exists():
+        previous = json.loads((out / "training_config.json").read_text())
+        changed = [k for k, v in held_out.items() if previous.get(k) != v]
+        if changed:
+            raise SystemExit(f"{out} was trained with a different {', '.join(changed)}: resume with "
+                             f"the same data and split.")
     trained = [name for name in names if name not in set(split["test"])]
     tokens = load_tokens(args.data, trained)
     session_ids = [index[name] for name in trained]
@@ -211,7 +222,7 @@ def main():
 
     if main_process:
         (out / "model_config.json").write_text(json.dumps(model.config, indent=2))
-        record = {**vars(args), "sessions": names, "test": split["test"], "validation": split["validation"],
+        record = {**vars(args), **held_out,
                   "n_parameters": n_params, "world_size": world_size, "mamba_ssm": mamba_ssm.__version__}
         (out / "training_config.json").write_text(json.dumps(record, indent=2))
 
@@ -250,7 +261,8 @@ def main():
         t_log = time.time()
         lr = args.lr
         for it, batch in enumerate(train_loader):
-            lr = get_lr(global_step, args.warmup_steps, args.lr, total_steps, steps_per_epoch)
+            lr = get_lr((epoch - 1) * steps_per_epoch + it, args.warmup_steps, args.lr, total_steps,
+                        steps_per_epoch)
             for g in optimizer.param_groups:
                 g["lr"] = lr
 
@@ -269,8 +281,8 @@ def main():
             gnorm_max = max(gnorm_max, gnorm)
 
             # latest.pt records the epochs completed, so a resume runs the epoch in
-            # progress again from its start with these weights; global_step is kept,
-            # so the learning-rate schedule carries on.
+            # progress again from its start with these weights. global_step counts
+            # every optimizer step taken.
             if main_process and global_step % CHECKPOINT_EVERY == 0:
                 save_checkpoint(latest_path, model, optimizer, epoch - 1, global_step)
 

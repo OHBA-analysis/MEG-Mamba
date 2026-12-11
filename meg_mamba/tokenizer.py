@@ -47,6 +47,8 @@ def tokenize(data, standardize=True):
     data = np.asarray(data, dtype=np.float64)
     if data.ndim != 2:
         raise ValueError(f"data must be (n_samples, n_channels), got shape {data.shape}")
+    if not np.isfinite(data).all():
+        raise ValueError("data has NaN or infinite values")
     if standardize:
         std = data.std(axis=0)
         data = (data - data.mean(axis=0)) / np.where(std == 0.0, 1.0, std)
@@ -66,6 +68,8 @@ def detokenize(tokens, sample=True, seed=None):
         float64 array of the same shape.
     """
     tokens = np.asarray(tokens).astype(np.int64)
+    if tokens.size and (tokens.min() < 0 or tokens.max() >= N_TOKENS):
+        raise ValueError(f"tokens must be in 0..{N_TOKENS - 1}")
     if not sample:
         return BIN_CENTRES[tokens]
     lower = np.concatenate([[BIN_EDGES[0]], BIN_EDGES])

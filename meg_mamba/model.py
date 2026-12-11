@@ -19,7 +19,6 @@ computes it from the session's own tokens; it is trained after the model
 
 import json
 import math
-import os
 from pathlib import Path
 
 import mamba_ssm
@@ -247,10 +246,10 @@ class MEGMamba(nn.Module):
         ``overrides`` supply extra __init__ args a subclass needs (e.g. n_stim). The
         loaded config dict is stashed on the model as ``.pretrained_config``.
         """
-        cfg = json.load(open(os.path.join(model_dir, "model_config.json")))
+        cfg = json.loads(Path(model_dir, "model_config.json").read_text())
         model = cls(**{**cfg, **overrides})
         state = torch.load(
-            os.path.join(model_dir, checkpoint), map_location="cpu", weights_only=True
+            Path(model_dir, checkpoint), map_location="cpu", weights_only=True
         )
         sd = state["model"] if isinstance(state, dict) and "model" in state else state
         missing, unexpected = model.load_state_dict(sd, strict=False)
@@ -269,6 +268,8 @@ class MEGMamba(nn.Module):
         """
         h = self.token_emb(tokens) + self.channel_emb(channel_ids).unsqueeze(1)
         if session_embedding is None:
+            if session_ids is None:
+                raise ValueError("give session_ids or session_embedding")
             session_embedding = self.session_emb(session_ids)
         return h + session_embedding.unsqueeze(1)
 

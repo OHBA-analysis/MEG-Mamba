@@ -7,13 +7,11 @@ Two primitives:
                                            low-rank trainable update (base stays frozen).
 
 For Mamba the right LoRA targets are the projection Linears (`in_proj`, `out_proj`),
-not the scan internals (A/B/C/dt/conv). NB an input-side adapter or LoRA on `in_proj`
-still needs gradients to flow back through the selective scan; if scan-backward is
-unsupported in your env (see the analysis project's check_backward.py), restrict LoRA
-to `out_proj` (+ ffn/head), which sit after the scan.
+not the scan internals (A/B/C/dt/conv). An input-side adapter or LoRA on `in_proj`
+needs gradients to flow back through the selective scan; `out_proj`, the FFNs and the
+head sit after the scan.
 
-No external dependency (not `peft`); ~1 file so you keep full control over which
-modules are adapted in this custom mamba_ssm fork.
+No external dependency (not `peft`).
 """
 
 import torch

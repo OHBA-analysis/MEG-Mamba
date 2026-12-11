@@ -51,6 +51,10 @@ def load_tokens(data_dir, names):
     """Load the tokens of the sessions ``names`` into RAM: a list of (n_samples,
     n_parcels) uint8 arrays."""
     store = [np.ascontiguousarray(read_tokens(data_dir, n), dtype=np.uint8) for n in names]
+    for name, tokens in zip(names, store):
+        if tokens.ndim != 2 or tokens.shape[1] != store[0].shape[-1]:
+            raise SystemExit(f"{data_dir}: {name} has shape {tokens.shape}, expected "
+                             f"(n_samples, {store[0].shape[-1]})")
     print(f"Loaded {len(store)} sessions ({sum(t.size for t in store) / 1e9:.1f} GB of tokens)")
     return store
 
