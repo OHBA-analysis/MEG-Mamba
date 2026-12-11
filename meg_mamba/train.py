@@ -155,14 +155,15 @@ def parse_args():
     p.add_argument("--run", required=True,
                    help="run name; outputs go to $MEG_MAMBA_PROJECT/runs/<model>/<run> (or a path)")
     p.add_argument("--seq-len", type=int, default=1000)  # 4 s @ 250 Hz
-    p.add_argument("--holdout", choices=["sessions", "windows", "both"], default="sessions",
+    p.add_argument("--holdout", choices=["sessions", "windows", "sessions+windows"], default="sessions",
                    help="validation set: the held-out sessions, never trained on; or only each "
-                        "held-out session's rollout window (the rest of it is trained on). both: "
+                        "held-out session's rollout window (the rest of it is trained on). "
+                        "sessions+windows: "
                         "the held-out sessions are never trained on or validated (unseen), and "
                         "--n-window-sessions other sessions each lose their rollout window, "
                         "which is the validation set and what generate.py rolls out")
     p.add_argument("--n-window-sessions", type=int, default=62,
-                   help="--holdout both: sessions whose rollout window is held out, drawn from "
+                   help="--holdout sessions+windows: sessions whose rollout window is held out, drawn from "
                         "the sessions not held out with --holdout-window-seed")
     p.add_argument("--holdout-window-len", type=int, default=16000,
                    help="--holdout windows: tokens per held-out window (generate.py's "
@@ -274,10 +275,10 @@ def main():
 
     n_sessions = max(int(e["index"]) for e in manifest["entries"]) + 1
     if session_embedding == "lookup" and args.holdout == "sessions":
-        raise SystemExit("--session-embedding lookup needs --holdout windows or both: a "
+        raise SystemExit("--session-embedding lookup needs --holdout windows or sessions+windows: a "
                          "validation session's vector would never be trained.")
     unseen_sessions = []
-    if args.holdout == "both":
+    if args.holdout == "sessions+windows":
         unseen_sessions = sorted(int(s) for s in holdout_sessions)
         rest = sorted({int(e["index"]) for e in manifest["entries"]} - set(unseen_sessions))
         if args.n_window_sessions > len(rest):
@@ -306,7 +307,7 @@ def main():
         world_size=world_size,
         seed=args.seed,
         holdout_window=((args.holdout_window_len, args.holdout_window_seed)
-                        if args.holdout in ("windows", "both") else None),
+                        if args.holdout in ("windows", "sessions+windows") else None),
         ref_len=ref_len,
         unseen_sessions=unseen_sessions,
     )

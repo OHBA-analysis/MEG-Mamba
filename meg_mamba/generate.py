@@ -7,7 +7,7 @@ session's channel + session ids (which index the feature table), then
 autoregressively generate ``n_generate`` more tokens per channel. Saves one
 ``*_gen.npz`` per session (``generated`` and ``real`` tokens, ``(T, n_parcels)``).
 
-A run trained with ``--holdout both`` is rolled out on its window sessions
+A run trained with ``--holdout sessions+windows`` is rolled out on its window sessions
 (``window_sessions`` in ``training_config.json``) instead: sessions it trained on
 outside their rollout windows. Its held-out sessions stay unseen.
 
@@ -225,7 +225,7 @@ def main():
     else:
         in_dir = inputs_dir(args.inputs)
     total_len = args.n_context + args.n_generate
-    if training_config.get("holdout") in ("windows", "both") and (
+    if training_config.get("holdout") in ("windows", "sessions+windows") and (
             total_len != training_config["holdout_window_len"]
             or args.seed != training_config["holdout_window_seed"]):
         raise SystemExit(
