@@ -13,5 +13,6 @@ job_resources() {
         prepare)  echo "--gpus=1 --time=02:00:00" ;;   # no CPU-only partition; 1 GPU brings 72 CPUs + ~115 GB
         train)    echo "--gpus=1 --time=24:00:00" ;;
         generate) echo "--gpus=1 --time=04:00:00" ;;
+        distill)  echo "--gpus=1 --time=04:00:00" ;;
     esac
 }

@@ -4,6 +4,7 @@
 #   slurm/submit.sh <cluster> prepare  <inputs-name> [prepare args]
 #   slurm/submit.sh <cluster> train    <model> <run>  [train args]
 #   slurm/submit.sh <cluster> generate <model> <run>  [generate args]
+#   slurm/submit.sh <cluster> distill  <model> <run>  [distill args]
 #
 # <cluster> is isambard or bmrc (settings in slurm/<cluster>/env.sh). Examples:
 #
@@ -17,7 +18,7 @@
 #   SBATCH_OPTS="--nodes=1 --gpus=4" slurm/submit.sh isambard train meg-mamba v1-rest --inputs v1-camcan-rest
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+usage() { sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
 [ $# -ge 3 ] || usage
 cluster=$1 kind=$2; shift 2
 [ -f "$REPO/slurm/$cluster/env.sh" ] || usage
@@ -27,11 +28,11 @@ case $kind in
     prepare)  name=$1; shift
               logs=$MEG_MAMBA_PROJECT/inputs/$name/logs
               set -- --name "$name" "$@" ;;
-    train|generate)
+    train|generate|distill)
               [ $# -ge 2 ] || usage
               model=$1 run=$2; shift 2
-              [ "$kind" = train ] && logs=$MEG_MAMBA_PROJECT/runs/$model/$run/logs \
-                                  || logs=$MEG_MAMBA_PROJECT/generated/$model/$run/logs
+              [ "$kind" = generate ] && logs=$MEG_MAMBA_PROJECT/generated/$model/$run/logs \
+                                     || logs=$MEG_MAMBA_PROJECT/runs/$model/$run/logs
               set -- --model "$model" --run "$run" "$@" ;;
     *) usage ;;
 esac

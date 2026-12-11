@@ -100,7 +100,7 @@ consecutive chunks of back-to-back shuffled passes (e.g. 8 quarter-pass epochs, 
 
 Each run records its arguments, inputs and the repo branch/commit (`training_config.json`, `launches.jsonl`).
 
-On a Slurm cluster, `slurm/submit.sh <cluster> {prepare|train|generate} ...` sets the roots and resources from `slurm/<cluster>/env.sh` (Isambard-AI and Oxford BMRC are provided) and writes the job log next to the outputs. See the header of [submit.sh](slurm/submit.sh).
+On a Slurm cluster, `slurm/submit.sh <cluster> {prepare|train|generate|distill} ...` sets the roots and resources from `slurm/<cluster>/env.sh` (Isambard-AI and Oxford BMRC are provided) and writes the job log next to the outputs. See the header of [submit.sh](slurm/submit.sh).
 
 ## Kernel constraints
 
@@ -132,6 +132,7 @@ meg_mamba/
   data.py                  # per-channel dataset + dataloaders
   train.py                 # training on one or several GPUs (bf16 AMP, warmup → constant / cosine / WSD LR, resume)
   generate.py              # AR generation on held-out sessions
+  distill.py               # distil a lookup session embedding into a session encoder
   peft.py                  # LoRA / freezing helpers for fine-tuning
   paths.py                 # the dataset and project roots
 weights/meg-mamba/         # released model: weights.pt, configs, metrics, session-feature transform, tokenizer/

@@ -9,7 +9,9 @@ autoregressively generate ``n_generate`` more tokens per channel. Saves one
 
 A run trained with ``--holdout sessions+windows`` is rolled out on its window sessions
 (``window_sessions`` in ``training_config.json``) instead: sessions it trained on
-outside their rollout windows. Its held-out sessions stay unseen.
+outside their rollout windows. Its held-out sessions stay unseen. A session-encoder model
+distilled from such a run (``distill.py``) is rolled out on them with ``--unseen``, into
+``<checkpoint name>_unseen``.
 
 A model with a session encoder gets its session term from the rest of the recording:
 the tokens outside the window, cut into stretches of the training reference length
@@ -202,6 +204,9 @@ def main():
     p.add_argument("--ref-tokens", type=int, default=0,
                    help="session-encoder models: give the encoder at most this many tokens of the "
                         "recording outside the rollout window (0 = all of it)")
+    p.add_argument("--unseen", action="store_true",
+                   help="session-encoder models: roll out the unseen sessions of the run "
+                        "(unseen_sessions in training_config.json) instead of its window sessions")
     p.add_argument("--chunks", default=None,
                    help="comma list of session-batch indices to run (default: all). Each "
                         "batch keeps its index-based seed, so jobs that each run some "
@@ -240,14 +245,19 @@ def main():
     encoder = getattr(model, "session_embedding", "features") == "encoder"
     ref_len = training_config.get("ref_len", 0) if encoder else 0
 
-    tag = Path(args.checkpoint).stem
+    if args.unseen and not (encoder and training_config.get("unseen_sessions")):
+        raise SystemExit("--unseen needs a session-encoder model whose run has unseen sessions.")
+    tag = Path(args.checkpoint).stem + ("_unseen" if args.unseen else "")
     out = Path(args.output_dir) if args.output_dir else generated_dir(args.model, args.run, tag)
     out.mkdir(parents=True, exist_ok=True)
     chunks = None if args.chunks is None else {int(c) for c in args.chunks.split(",")}
     cfg_name = "generate_config.json" if chunks is None else f"generate_config.chunks-{args.chunks.replace(',', '+')}.json"
     (out / cfg_name).write_text(json.dumps(
         {**vars(args), "run_dir": str(rdir), "inputs_dir": str(in_dir), "git": git_info()}, indent=2))
-    eval_set = set(training_config.get("window_sessions") or holdout_sessions)
+    if args.unseen:
+        eval_set = set(training_config["unseen_sessions"])
+    else:
+        eval_set = set(training_config.get("window_sessions") or holdout_sessions)
     entries = [(int(e["index"]), e) for e in manifest["entries"] if int(e["index"]) in eval_set]
     print(f"Generating for {len(entries)} eval sessions "
           f"(n_context={args.n_context}, n_generate={args.n_generate}, "
