@@ -1,28 +1,26 @@
-"""Generate token rollouts for the held-out sessions.
+"""Generate token rollouts.
 
-The held-out sessions (``holdout_sessions.json`` in the run's inputs) never appear
-in training. For each we take a random ``n_context + n_generate`` window of its
-recording, condition on the first ``n_context`` real tokens of that window plus the
-session's channel + session ids (which index the feature table), then
-autoregressively generate ``n_generate`` more tokens per channel. Saves one
-``*_gen.npz`` per session (``generated`` and ``real`` tokens, ``(T, n_parcels)``).
+For each session we take the ``n_context + n_generate`` window of its recording that
+training held out (``rollout_window``), condition on the first ``n_context`` real tokens
+of that window, then autoregressively generate ``n_generate`` more tokens per channel.
+Saves one ``*_gen.npz`` per session (``generated`` and ``real`` tokens, ``(T, n_parcels)``).
 
-A run trained with ``--holdout sessions+windows`` is rolled out on its window sessions
-(``window_sessions`` in ``training_config.json``) instead: sessions it trained on
-outside their rollout windows. Its held-out sessions stay unseen. A session-encoder model
-distilled from such a run (``distill.py``) is rolled out on them with ``--unseen``, into
-``<checkpoint name>_unseen``.
+A trained (lookup) model is rolled out on its window sessions (``window_sessions`` in
+``training_config.json``): sessions it trained on outside their rollout windows. A
+session-encoder model distilled from it (``distill.py``) is rolled out on the same
+sessions, or with ``--unseen`` on the sessions that were never trained on
+(``unseen_sessions``), into ``<checkpoint name>_unseen``.
 
-A model with a session encoder gets its session term from the rest of the recording:
-the tokens outside the window, cut into stretches of the training reference length
-(``--ref-tokens`` limits how many tokens it is given).
+A session-encoder model gets its session term from the rest of the recording: the tokens
+outside the window, cut into stretches of the training reference length (``--ref-tokens``
+limits how many tokens it is given).
 
 Output: ``$MEG_MAMBA_PROJECT/generated/<model>/<run>/<checkpoint>/`` unless
 ``--output-dir`` is given.
 
 Example:
 
-    python -m meg_mamba.generate --model meg-mamba --run v1-rest --checkpoint snapshot_e3.pt
+    python -m meg_mamba.generate --model meg-mamba --run mulaw --checkpoint snapshot_e3.pt
 """
 
 import argparse
@@ -130,7 +128,7 @@ def generate(
         context:     (M, n_ctx) int tokens — M independent channel-sequences.
         channel_ids: (M,) int channel index for each row.
         n_generate:  number of new tokens to generate per row.
-        session_ids: (M,) int session index (indexes the feature table).
+        session_ids: (M,) int session index (indexes the session table).
         temperature / top_k / top_p: sampling controls (defaults = plain
             multinomial at temperature 1.0).
         session_term: (M, d_model) session term of each row, for a model with a
@@ -184,19 +182,19 @@ def generate(
 
 
 def main():
-    p = argparse.ArgumentParser(description="Generate rollouts for the held-out sessions.")
+    p = argparse.ArgumentParser(description="Generate rollouts.")
     p.add_argument("--model", default="meg-mamba", choices=sorted(MODELS))
     p.add_argument("--run", required=True,
                    help="run name under $MEG_MAMBA_PROJECT/runs/<model> (or a path)")
     p.add_argument("--checkpoint", default="best_model.pt",
                    help="checkpoint file in the run directory, e.g. snapshot_e3.pt")
     p.add_argument("--inputs", default=None,
-                   help="inputs to take held-out sessions + features from (default: the run's)")
+                   help="inputs to take the sessions from (default: the run's)")
     p.add_argument("--output-dir", default=None)
     p.add_argument("--n-context", type=int, default=1000)   # 4 s @ 250 Hz
-    p.add_argument("--n-generate", type=int, default=7500)  # 30 s self-conditioned
+    p.add_argument("--n-generate", type=int, default=15000)  # 60 s self-conditioned
     p.add_argument("--session-batch", type=int, default=4,
-                   help="held-out sessions per chunk; kernel batch = session_batch x n_parcels.")
+                   help="sessions per chunk; kernel batch = session_batch x n_parcels.")
     p.add_argument("--temperature", type=float, default=1.0)
     p.add_argument("--top-k", type=int, default=0)
     p.add_argument("--top-p", type=float, default=1.0)
@@ -205,8 +203,8 @@ def main():
                    help="session-encoder models: give the encoder at most this many tokens of the "
                         "recording outside the rollout window (0 = all of it)")
     p.add_argument("--unseen", action="store_true",
-                   help="session-encoder models: roll out the unseen sessions of the run "
-                        "(unseen_sessions in training_config.json) instead of its window sessions")
+                   help="session-encoder models: roll out the unseen sessions "
+                        "(unseen_sessions in training_config.json) instead of the window sessions")
     p.add_argument("--chunks", default=None,
                    help="comma list of session-batch indices to run (default: all). Each "
                         "batch keeps its index-based seed, so jobs that each run some "
@@ -230,23 +228,23 @@ def main():
     else:
         in_dir = inputs_dir(args.inputs)
     total_len = args.n_context + args.n_generate
-    if training_config.get("holdout") in ("windows", "sessions+windows") and (
-            total_len != training_config["holdout_window_len"]
+    if (total_len != training_config["holdout_window_len"]
             or args.seed != training_config["holdout_window_seed"]):
         raise SystemExit(
             f"{rdir.name} held out {training_config['holdout_window_len']}-token windows placed "
             f"with seed {training_config['holdout_window_seed']} and trained on the rest of each "
             f"session: --n-context + --n-generate and --seed must match them.")
-    manifest, holdout_sessions, features_path = load_inputs(in_dir)
+    manifest, _ = load_inputs(in_dir)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = load_model(rdir / args.checkpoint, device, session_features=features_path)
+    model = load_model(rdir / args.checkpoint, device)
     C = model.n_parcels
-    encoder = getattr(model, "session_embedding", "features") == "encoder"
+    encoder = model.session_embedding == "encoder"
     ref_len = training_config.get("ref_len", 0) if encoder else 0
 
-    if args.unseen and not (encoder and training_config.get("unseen_sessions")):
-        raise SystemExit("--unseen needs a session-encoder model whose run has unseen sessions.")
+    if args.unseen and not encoder:
+        raise SystemExit("--unseen needs a session-encoder model: the lookup has no vector "
+                         "for a session it never trained on.")
     tag = Path(args.checkpoint).stem + ("_unseen" if args.unseen else "")
     out = Path(args.output_dir) if args.output_dir else generated_dir(args.model, args.run, tag)
     out.mkdir(parents=True, exist_ok=True)
@@ -254,10 +252,7 @@ def main():
     cfg_name = "generate_config.json" if chunks is None else f"generate_config.chunks-{args.chunks.replace(',', '+')}.json"
     (out / cfg_name).write_text(json.dumps(
         {**vars(args), "run_dir": str(rdir), "inputs_dir": str(in_dir), "git": git_info()}, indent=2))
-    if args.unseen:
-        eval_set = set(training_config["unseen_sessions"])
-    else:
-        eval_set = set(training_config.get("window_sessions") or holdout_sessions)
+    eval_set = set(training_config["unseen_sessions" if args.unseen else "window_sessions"])
     entries = [(int(e["index"]), e) for e in manifest["entries"] if int(e["index"]) in eval_set]
     print(f"Generating for {len(entries)} eval sessions "
           f"(n_context={args.n_context}, n_generate={args.n_generate}, "

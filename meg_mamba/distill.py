@@ -22,8 +22,7 @@ window sessions, or on its unseen sessions with ``--unseen``.
 
 Example:
 
-    python -m meg_mamba.distill --teacher mulaw-lookup --teacher-checkpoint snapshot_e2.pt \\
-        --run mulaw-lookup-enc
+    python -m meg_mamba.distill --teacher mulaw --run mulaw-encoder
 """
 
 import argparse
@@ -95,7 +94,7 @@ def build_student(teacher, config, parcel_mean, enc_d_model, enc_n_layers, enc_h
     """A session-encoder model with the teacher's predictor, frozen, and ``parcel_mean``
     (n_parcels, d_model) added to its channel embedding. Returns ``(model, model kwargs)``."""
     kwargs = {k: v for k, v in config.items()
-              if k not in ("model", "n_sessions", "sess_emb_dim", "sess_table_init_std", "session_film")}
+              if k not in ("model", "n_sessions", "sess_emb_dim")}
     kwargs.update(session_embedding="encoder", enc_d_model=enc_d_model, enc_n_layers=enc_n_layers,
                   enc_headdim=enc_headdim)
     student = type(teacher)(**kwargs)
@@ -173,13 +172,12 @@ def main():
     teacher_dir = run_dir(args.model, args.teacher)
     teacher_config = json.loads((teacher_dir / "training_config.json").read_text())
     model_config = json.loads((teacher_dir / "model_config.json").read_text())
-    if model_config.get("session_embedding") != "lookup" or model_config.get("session_film"):
-        raise SystemExit(f"{teacher_dir.name}: the teacher must have the lookup session embedding, "
-                         f"without --session-film.")
+    if model_config.get("session_embedding") != "lookup":
+        raise SystemExit(f"{teacher_dir.name}: the teacher must have the lookup session embedding.")
     in_dir = Path(teacher_config["inputs_dir"])
-    manifest, holdout_sessions, _ = load_inputs(in_dir)
-    unseen = {int(s) for s in teacher_config.get("unseen_sessions", [])}
-    window_sessions = {int(s) for s in teacher_config.get("window_sessions") or holdout_sessions}
+    manifest, _ = load_inputs(in_dir)
+    unseen = {int(s) for s in teacher_config["unseen_sessions"]}
+    window_sessions = {int(s) for s in teacher_config["window_sessions"]}
     window_len, window_seed = teacher_config["holdout_window_len"], teacher_config["holdout_window_seed"]
 
     # Sessions: those the teacher trained on, split into the distillation's own train and validation.
@@ -229,7 +227,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     (out / "model_config.json").write_text(json.dumps({"model": args.model, **model_kwargs}, indent=2))
     record = {**vars(args), "inputs": teacher_config.get("inputs"), "inputs_dir": str(in_dir),
-              "seq_len": teacher_config.get("seq_len"), "holdout": teacher_config.get("holdout"),
+              "seq_len": teacher_config.get("seq_len"),
               "holdout_window_len": window_len, "holdout_window_seed": window_seed,
               "window_sessions": sorted(window_sessions), "unseen_sessions": sorted(unseen),
               "teacher_dir": str(teacher_dir), "teacher_git": teacher_config.get("git"),

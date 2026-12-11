@@ -1,7 +1,7 @@
 """Model registry.
 
 Each model module provides ``MODEL_CLASS``, ``TRAIN_DEFAULTS``, ``add_args(parser)``
-and ``model_kwargs(args, n_parcels, vocab_size, sess_emb_feat_dim, n_sessions)``. ``MODEL_CLASS``
+and ``model_kwargs(args, n_parcels, vocab_size, n_sessions)``. ``MODEL_CLASS``
 has ``batch_loss(batch)``: the loss and metrics for a batch from the data loader.
 
 A checkpoint directory holds ``model_config.json`` (the ``__init__`` kwargs plus
@@ -12,7 +12,6 @@ import importlib
 import json
 from pathlib import Path
 
-import numpy as np
 import torch
 
 MODELS = {
@@ -27,14 +26,12 @@ def get(name):
     return importlib.import_module(MODELS[name])
 
 
-def load_model(checkpoint, device="cpu", session_features=None):
+def load_model(checkpoint, device="cpu"):
     """Build a model from ``model_config.json`` next to ``checkpoint`` and load its weights.
 
     ``checkpoint`` is a training checkpoint (``{"model": state_dict, ...}``) or a
-    bare state dict (``weights.pt``). If ``session_features`` (an ``.npz`` with
-    ``feat``) is given, it is installed with ``set_session_features`` (only for a model
-    whose session embedding takes the features). Raises if
-    ``training_config.json`` next to the checkpoint records another mamba_ssm version.
+    bare state dict (``weights.pt``). Raises if ``training_config.json`` next to the
+    checkpoint records another mamba_ssm version.
     """
     checkpoint = Path(checkpoint)
     config = json.loads((checkpoint.parent / "model_config.json").read_text())
@@ -50,8 +47,5 @@ def load_model(checkpoint, device="cpu", session_features=None):
     state = torch.load(checkpoint, map_location="cpu", weights_only=True)
     model.load_state_dict(state["model"] if "model" in state else state)
     model = model.to(device).eval()
-    if session_features is not None and getattr(model, "session_embedding", "features") == "features":
-        table = torch.tensor(np.load(session_features)["feat"], dtype=torch.float32)
-        model.set_session_features(table)
     model.registry_name = name
     return model

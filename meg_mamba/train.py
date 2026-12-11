@@ -10,9 +10,14 @@ Writes to ``$MEG_MAMBA_PROJECT/runs/<model>/<run>/``: ``model_config.json``,
 branch/commit), ``launches.jsonl`` (commit of every launch/resume), ``metrics.json`` (one row per epoch), ``latest.pt``,
 ``best_model.pt`` and ``snapshot_e<N>.pt``. Rerun the same command to resume.
 
+The held-out sessions of the inputs are never trained on or validated (the unseen
+sessions). ``--n-window-sessions`` other sessions each lose one rollout window, which is
+the validation set and what ``generate.py`` rolls out. Both lists are recorded in
+``training_config.json`` (``unseen_sessions``, ``window_sessions``).
+
 Example (the released MEG-Mamba recipe is the default):
 
-    python -m meg_mamba.train --model meg-mamba --inputs v1-camcan-rest --run v1-rest
+    python -m meg_mamba.train --model meg-mamba --inputs v1-mulaw-camcan-rest --run mulaw
 """
 
 import argparse
@@ -155,25 +160,13 @@ def parse_args():
     p.add_argument("--run", required=True,
                    help="run name; outputs go to $MEG_MAMBA_PROJECT/runs/<model>/<run> (or a path)")
     p.add_argument("--seq-len", type=int, default=1000)  # 4 s @ 250 Hz
-    p.add_argument("--holdout", choices=["sessions", "windows", "sessions+windows"], default="sessions",
-                   help="validation set: the held-out sessions, never trained on; or only each "
-                        "held-out session's rollout window (the rest of it is trained on). "
-                        "sessions+windows: "
-                        "the held-out sessions are never trained on or validated (unseen), and "
-                        "--n-window-sessions other sessions each lose their rollout window, "
-                        "which is the validation set and what generate.py rolls out")
     p.add_argument("--n-window-sessions", type=int, default=62,
-                   help="--holdout sessions+windows: sessions whose rollout window is held out, drawn from "
-                        "the sessions not held out with --holdout-window-seed")
+                   help="sessions whose rollout window is held out for validation, drawn from the "
+                        "sessions not held out with --holdout-window-seed")
     p.add_argument("--holdout-window-len", type=int, default=16000,
-                   help="--holdout windows: tokens per held-out window (generate.py's "
-                        "--n-context + --n-generate)")
+                   help="tokens per held-out window (generate.py's --n-context + --n-generate)")
     p.add_argument("--holdout-window-seed", type=int, default=0,
-                   help="--holdout windows: generate.py's --seed, which places the windows")
-
-    p.add_argument("--ref-len", type=int, default=15000,
-                   help="--session-embedding encoder: tokens of the reference stretch the session "
-                        "encoder reads for each example (60 s @ 250 Hz)")
+                   help="generate.py's --seed, which places the windows")
 
     spec.add_args(p)
 
@@ -182,17 +175,15 @@ def parse_args():
                    help="channel-sequences per step (the global batch, split evenly between the GPUs)")
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--weight-decay", type=float, default=0.01)
-    p.add_argument("--warmup-epochs", type=int, default=1)
-    p.add_argument("--warmup-steps", type=int, default=None,
-                   help="Override warmup length in steps (else warmup_epochs * steps_per_epoch).")
-    p.add_argument("--schedule", default="constant", choices=["constant", "cosine", "wsd"],
+    p.add_argument("--warmup-steps", type=int, default=2000, help="linear LR warmup, in steps")
+    p.add_argument("--schedule", default="wsd", choices=["constant", "cosine", "wsd"],
                    help="LR after warmup: constant; cosine decay to --min-lr at the end of --epochs; "
                         "or wsd, constant then a cosine decay to --min-lr over the last --decay-epochs "
                         "(the end is set by --epochs, so keep it fixed on resume).")
     p.add_argument("--decay-epochs", type=float, default=1.0,
                    help="wsd: length of the final decay, in epochs (of --max-steps-per-epoch steps if set)")
     p.add_argument("--min-lr", type=float, default=0.0, help="final LR of the cosine / wsd decay")
-    p.add_argument("--epochs", type=int, default=15)
+    p.add_argument("--epochs", type=int, default=3)
     p.add_argument("--grad-clip", type=float, default=1.0)
     p.add_argument("--no-amp", action="store_true", help="Disable bf16 autocast (train in fp32).")
 
@@ -259,74 +250,47 @@ def main():
             f"--seq-len ({args.seq_len}) must be a multiple of 8 for the "
             f"Mamba-3 MIMO kernel (chunk_size=8)."
         )
-    session_embedding = getattr(args, "session_embedding", "features")
-    ref_len = args.ref_len if session_embedding == "encoder" else 0
-    if ref_len % 8 != 0:
-        raise SystemExit(f"--ref-len ({ref_len}) must be a multiple of 8 (Mamba-3 MIMO kernel).")
 
-    # Data: train on the non-held-out sessions (full time); the held-out
-    # sessions are the validation set (zero-shot, via feature conditioning).
-    # Inputs: manifest, frozen held-out sessions, session-feature table.
-    # Data dims come from the manifest so the model always matches the tokens.
+    # Inputs: manifest and frozen held-out sessions. Data dims come from the manifest so
+    # the model always matches the tokens.
     in_dir = inputs_dir(args.inputs)
-    manifest, holdout_sessions, features_path = load_inputs(in_dir)
+    manifest, holdout_sessions = load_inputs(in_dir)
     n_parcels = manifest["n_parcels"]
     vocab_size = int(manifest["vocab_size"])
-
     n_sessions = max(int(e["index"]) for e in manifest["entries"]) + 1
-    if session_embedding == "lookup" and args.holdout == "sessions":
-        raise SystemExit("--session-embedding lookup needs --holdout windows or sessions+windows: a "
-                         "validation session's vector would never be trained.")
-    unseen_sessions = []
-    if args.holdout == "sessions+windows":
-        unseen_sessions = sorted(int(s) for s in holdout_sessions)
-        rest = sorted({int(e["index"]) for e in manifest["entries"]} - set(unseen_sessions))
-        if args.n_window_sessions > len(rest):
-            raise SystemExit(f"--n-window-sessions {args.n_window_sessions} > {len(rest)} sessions")
-        rng = np.random.RandomState(args.holdout_window_seed)
-        holdout_sessions = sorted(int(s) for s in rng.choice(rest, args.n_window_sessions, replace=False))
-        args.window_sessions = holdout_sessions
-        args.unseen_sessions = unseen_sessions
 
-    if session_embedding != "features":
-        cond_table, sess_emb_feat_dim = None, 0
-        print(f"Inputs: {in_dir} | session embedding: {session_embedding} ({n_sessions} sessions"
-              + (f", {ref_len}-token reference stretches)" if ref_len else ")"))
-    else:
-        # Embedding-MLP feature table (per session, parcel) — zero-shot to held-out sessions.
-        cond_table = torch.tensor(np.load(features_path)["feat"], dtype=torch.float32)  # (n_sess, n_parcels, F)
-        sess_emb_feat_dim = int(cond_table.shape[-1])
-        print(f"Inputs: {in_dir} | features table {tuple(cond_table.shape)}")
+    # Split: the held-out sessions are unseen; the window sessions are drawn from the rest.
+    unseen_sessions = sorted(int(s) for s in holdout_sessions)
+    rest = sorted({int(e["index"]) for e in manifest["entries"]} - set(unseen_sessions))
+    if args.n_window_sessions > len(rest):
+        raise SystemExit(f"--n-window-sessions {args.n_window_sessions} > {len(rest)} sessions")
+    rng = np.random.RandomState(args.holdout_window_seed)
+    window_sessions = sorted(int(s) for s in rng.choice(rest, args.n_window_sessions, replace=False))
+    args.window_sessions = window_sessions
+    args.unseen_sessions = unseen_sessions
+    print(f"Inputs: {in_dir} | {n_sessions} sessions")
 
     train_loader, val_loader = create_dataloaders(
-        manifest, holdout_sessions,
+        manifest, window_sessions, args.holdout_window_len, args.holdout_window_seed,
+        unseen_sessions=unseen_sessions,
         batch_size=args.batch_size,
         seq_len=args.seq_len,
         num_workers=args.num_workers,
         rank=rank,
         world_size=world_size,
         seed=args.seed,
-        holdout_window=((args.holdout_window_len, args.holdout_window_seed)
-                        if args.holdout in ("windows", "sessions+windows") else None),
-        ref_len=ref_len,
-        unseen_sessions=unseen_sessions,
     )
 
     # Model
-    model_kwargs = spec.model_kwargs(args, n_parcels, vocab_size, sess_emb_feat_dim, n_sessions)
+    model_kwargs = spec.model_kwargs(args, n_parcels, vocab_size, n_sessions)
     model = spec.MODEL_CLASS(**model_kwargs).to(device)
-    if cond_table is not None:
-        model.set_session_features(cond_table)
     step_loss = BatchLoss(model)
     if distributed:
-        # Every process installs the same session-feature table, so buffers aren't re-broadcast each step.
         step_loss = DistributedDataParallel(step_loss, device_ids=[device.index], broadcast_buffers=False)
 
     n_params = sum(p.numel() for p in model.parameters())
-    print(f"{args.model}: {n_params/1e6:.2f}M params, {len(holdout_sessions)} sessions "
-          f"held out ({args.holdout}; validation)"
-          + (f", {len(unseen_sessions)} sessions unseen" if unseen_sessions else "")
-          + f", sess_emb_feat_dim={sess_emb_feat_dim}, {world_size} GPU(s)")
+    print(f"{args.model}: {n_params/1e6:.2f}M params, {len(window_sessions)} window sessions "
+          f"(validation), {len(unseen_sessions)} sessions unseen, {world_size} GPU(s)")
 
     if main_process:
         (out / "model_config.json").write_text(json.dumps({"model": args.model, **model_kwargs}, indent=2))
@@ -344,7 +308,7 @@ def main():
     steps_per_epoch = len(train_loader)
     if args.max_steps_per_epoch:
         steps_per_epoch = min(steps_per_epoch, args.max_steps_per_epoch)
-    warmup_steps = args.warmup_steps if args.warmup_steps is not None else args.warmup_epochs * steps_per_epoch
+    warmup_steps = args.warmup_steps
 
     # Resume
     start_epoch, global_step, best_val = 0, 0, float("inf")
@@ -433,7 +397,7 @@ def main():
 
         t_train = time.time() - t0
         peak_gb = torch.cuda.max_memory_allocated() / 1e9 if torch.cuda.is_available() else 0.0
-        # Validation = the held-out SESSIONS (unseen session × unseen time).
+        # Validation = the held-out windows of the window sessions.
         val = evaluate(model, val_loader, device, amp_dtype, args.max_val_batches, distributed)
         if distributed:
             sums = torch.tensor([run_ce, run_top1], dtype=torch.float64, device=device)
@@ -456,7 +420,7 @@ def main():
             "grad_norm_mean": gnorm_mean,
             "grad_norm_max": gnorm_max,
             "lr": lr,
-            # held-out sessions (zero-shot validation)
+            # held-out windows (validation)
             "heldout_ce": val["val_ce"],
             "heldout_top1": val["val_top1"],
             "heldout_ppl": float(np.exp(val["val_ce"])),

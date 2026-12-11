@@ -3,24 +3,20 @@
 Reads ``<datasets>/<release>/manifest.csv`` (one row per session), selects
 sessions by split / dataset / task, and writes ``<project>/inputs/<name>/``:
 
-    manifest.pt                    sessions (index, id, metadata, tokens_file, length) + data dims
-    holdout_sessions.json          frozen held-out set (the validation set; never trained on)
-    session_features.npz           per-(session, parcel) feature table (features.py)
-    session_feature_transform.npz  the frozen feature transform
-    prepare_config.json            the arguments used + the repo commit
+    manifest.pt            sessions (index, id, metadata, tokens_file, length) + data dims
+    holdout_sessions.json  frozen held-out set: never trained on or validated
+    prepare_config.json    the arguments used + the repo commit
 
 Each tokenization of a release has its own directory,
 ``<release>/<tokenization>/{model,tokenized}/``; a session's tokens are at
 ``<release>/<tokenization>/tokenized/<split>/<session>.h5``. ``tokens_file`` is
 stored relative to the datasets root, so the same inputs work on any cluster. The
-vocabulary size comes from the tokenizer's ``model/vocab.pkl`` (EphysTokenizer:
-compacted ids ``0..max`` of ``label_map``; mu-law: the number of bins).
+vocabulary size comes from the tokenizer's ``model/vocab.pkl`` (mu-law: the number of
+bins).
 
-Examples (MEG-Mamba, CamCAN rest from v1):
+Example (MEG-Mamba, CamCAN rest from v1):
 
-    python -m meg_mamba.prepare --release v1 --tokenization etkn_causal --dataset camcan --task rest
-    python -m meg_mamba.prepare --release v1 --tokenization mulaw --dataset camcan --task rest \
-        --feature-bins 64
+    python -m meg_mamba.prepare --release v1 --tokenization mulaw --dataset camcan --task rest
 """
 
 import argparse
@@ -33,7 +29,6 @@ import h5py
 import numpy as np
 import torch
 
-from .features import compute_session_features
 from .paths import datasets_root, inputs_dir, tokens_path
 from .utils import git_info
 
@@ -55,8 +50,8 @@ def select_sessions(manifest_csv, split, dataset, task):
 
 
 def tokenizer_vocab_size(tokenization_dir):
-    """Number of token ids the tokenizer can emit: max compacted id + 1 (EphysTokenizer),
-    or the number of bins (mu-law)."""
+    """Number of token ids the tokenizer can emit: the number of bins (mu-law), or
+    max compacted id + 1 for a tokenizer with a ``label_map``."""
     with open(Path(tokenization_dir) / "model" / "vocab.pkl", "rb") as f:
         vocab = pickle.load(f)
     if "label_map" in vocab:
@@ -81,7 +76,7 @@ def scan_sessions(rows, release, tokenization):
     entries, n_parcels = [], None
     for idx, r in enumerate(rows):
         entry = {
-            "index": idx,  # session_id: indexes the feature table
+            "index": idx,  # session_id: indexes the session table
             "session": r["session"],
             "subject": r["subject"],
             "dataset": r["dataset"],
@@ -104,7 +99,7 @@ def scan_sessions(rows, release, tokenization):
 def holdout_sessions(entries, by, frac, seed):
     """Frozen held-out set.
 
-    by="session": a seeded random ``frac`` of sessions (the preprint's rule).
+    by="session": a seeded random ``frac`` of sessions.
     by="subject": a seeded random ``frac`` of subjects, with all their sessions,
         so no held-out subject is seen in training (use when subjects have
         several sessions, e.g. rest + task).
@@ -122,7 +117,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--release", required=True, help="dataset release under $MEG_MAMBA_DATASETS, e.g. v1")
     p.add_argument("--tokenization", required=True,
-                   help="tokenization directory of the release, e.g. etkn_causal or mulaw")
+                   help="tokenization directory of the release, e.g. mulaw")
     p.add_argument("--split", default="train", help="comma list of manifest splits")
     p.add_argument("--dataset", default=None, help="comma list of datasets (default: all)")
     p.add_argument("--task", default=None, help="comma list of tasks (default: all)")
@@ -132,11 +127,6 @@ def main():
     p.add_argument("--holdout-by", choices=["session", "subject"], default="session")
     p.add_argument("--holdout-frac", type=float, default=0.1)
     p.add_argument("--holdout-seed", type=int, default=42)
-    p.add_argument("--bigram-pca", type=int, default=200)
-    p.add_argument("--feature-bins", type=int, default=None,
-                   help="session features count token ids in this many contiguous groups "
-                        "(default: the vocab size); for tokenizations whose ids are ordered "
-                        "by amplitude, e.g. mulaw")
     args = p.parse_args()
 
     name = args.name or "-".join([args.release, args.tokenization, (args.dataset or "all").replace(",", "+"),
@@ -175,8 +165,6 @@ def main():
          "n_total": len(entries), "sessions": held}, indent=2))
     print(f"  held out: {len(held)}/{len(entries)} sessions (by {args.holdout_by}, seed {args.holdout_seed})")
 
-    compute_session_features(manifest, held, out, bigram_pca=args.bigram_pca,
-                             feature_bins=args.feature_bins)
     (out / "prepare_config.json").write_text(json.dumps({**vars(args), "name": name, "git": git_info()}, indent=2))
     print(f"Done -> {out}")
 

@@ -8,17 +8,18 @@
 #
 # <cluster> is isambard or bmrc (settings in slurm/<cluster>/env.sh). Examples:
 #
-#   slurm/submit.sh isambard prepare v1-camcan-rest --release v1 --tokenization etkn_causal \
+#   slurm/submit.sh isambard prepare v1-mulaw-camcan-rest --release v1 --tokenization mulaw \
 #       --dataset camcan --task rest
-#   slurm/submit.sh isambard train meg-mamba v1-rest --inputs v1-camcan-rest
-#   slurm/submit.sh isambard generate meg-mamba v1-rest --checkpoint snapshot_e3.pt
+#   slurm/submit.sh isambard train meg-mamba mulaw --inputs v1-mulaw-camcan-rest
+#   slurm/submit.sh isambard distill meg-mamba mulaw-encoder --teacher mulaw
+#   slurm/submit.sh isambard generate meg-mamba mulaw-encoder --checkpoint distilled.pt --unseen
 #
 # Extra sbatch options (override the defaults): SBATCH_OPTS="--time=00:30:00" slurm/submit.sh ...
 # Multi-GPU training on one Isambard node (torchrun; --batch-size is the global batch):
-#   SBATCH_OPTS="--nodes=1 --gpus=4" slurm/submit.sh isambard train meg-mamba v1-rest --inputs v1-camcan-rest
+#   SBATCH_OPTS="--nodes=1 --gpus=2" slurm/submit.sh isambard train meg-mamba mulaw --inputs v1-mulaw-camcan-rest
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-usage() { sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+usage() { sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
 [ $# -ge 3 ] || usage
 cluster=$1 kind=$2; shift 2
 [ -f "$REPO/slurm/$cluster/env.sh" ] || usage
