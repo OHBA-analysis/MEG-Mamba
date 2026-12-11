@@ -90,19 +90,35 @@ data = detokenize(tokens)               # tokens → float, in standard deviatio
 
 ## Data
 
-A dataset is a directory with one file of tokens per session, `(n_samples, n_parcels)`: either `<session>.npy`, or `<session>.h5` with the array in a dataset called `tokens`. Every session must have the same parcels in the same order.
+### Format
 
-The sessions are split three ways:
+A folder with one token file per session. Each file holds an array of shape `(n_samples, n_parcels)`, saved as either:
 
-| Sessions | Use |
-|---|---|
-| unseen | never trained on or validated: the test set. Their session embedding comes from the session encoder |
-| window | trained on, except one 64 s window each. Those windows are the validation set |
-| the rest | trained on in full |
+- `<session>.npy`, or
+- `<session>.h5`, with the array in a dataset called `tokens`.
 
-By default 10% of the sessions are unseen and another 10% are window sessions, drawn at random from `--seed`. To choose them, pass `--split` a JSON file with the lists `unseen` and `window` of session names.
+Every session must have the same parcels in the same order.
 
-The released model is trained on [Cam-CAN](https://cam-can.mrc-cbu.cam.ac.uk/dataset/) resting-state: 621 sessions (one per subject), 96.6 hours at 250 Hz (median 9.3 min/session), with 62 unseen sessions and 62 window sessions. The raw (MaxFiltered) MEG data was preprocessed, source reconstructed, and parcellated onto [Schaefer100](https://osl-dynamics.readthedocs.io/en/latest/parcellations/schaefer100.html) with [osl-dynamics](https://github.com/OHBA-analysis/osl-dynamics) (see [tutorial](https://osl-dynamics.readthedocs.io/en/latest/tutorials_build/0-2_meg_batch_processing.html)), then tokenized.
+### Held-out data
+
+Two parts of the data are held out of training:
+
+| Held out | How much | Used to test |
+|---|---|---|
+| **Unseen sessions**: whole sessions | 10% of the sessions | new sessions. The model has no learned session embedding for them, so it comes from the session encoder |
+| **Validation windows**: one 64 s stretch from each of some other sessions | another 10% of the sessions | sessions in the training data: the rest of each of these sessions is trained on, so the model has a learned session embedding for it |
+
+All other data is trained on. The validation loss during training is computed on the validation windows, and rollouts are generated for the validation windows and for a 64 s stretch of each unseen session.
+
+The sessions are picked at random (`--seed`). To pick them yourself, pass `--split split.json`:
+
+```json
+{"unseen": ["sub-01", "sub-02"], "window": ["sub-03", "sub-04"]}
+```
+
+### Released model
+
+Trained on [Cam-CAN](https://cam-can.mrc-cbu.cam.ac.uk/dataset/) resting-state MEG: 621 sessions (one per subject), 96.6 hours at 250 Hz, of which 62 sessions are unseen and 62 have a validation window. The raw (MaxFiltered) data was preprocessed, source reconstructed and parcellated onto [Schaefer100](https://osl-dynamics.readthedocs.io/en/latest/parcellations/schaefer100.html) with [osl-dynamics](https://github.com/OHBA-analysis/osl-dynamics) (see [tutorial](https://osl-dynamics.readthedocs.io/en/latest/tutorials_build/0-2_meg_batch_processing.html)), then tokenized.
 
 ## Training and generation
 
@@ -113,7 +129,7 @@ python -m meg_mamba.train --data tokens/ --out runs/meg-mamba
 # 2. Train its session encoder
 python -m meg_mamba.distill --run runs/meg-mamba
 
-# 3. Generate rollouts: on the held-out windows of the window sessions, and on the unseen sessions
+# 3. Generate rollouts: of the validation windows, and of the unseen sessions
 python -m meg_mamba.generate --run runs/meg-mamba --out rollouts/window
 python -m meg_mamba.generate --run runs/meg-mamba --unseen --out rollouts/unseen
 ```
