@@ -420,7 +420,7 @@ class MEGMamba2(NextTokenModel):
         vocab_size=256,
         d_model=1024,
         d_private=256,
-        d_emb=128,
+        d_emb=64,
         n_layers=4,
         n_private_in=1,
         n_private_out=1,

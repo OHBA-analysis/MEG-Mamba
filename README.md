@@ -69,7 +69,7 @@ Session encoder   reference tokens (S, P, R) → session embedding (S, d_emb)
 
 ## MEG-Mamba-2
 
-MEG-Mamba-2 (`--model meg-mamba-2`) models all the parcels of a session together, to generate data with realistic connectivity. It is work in progress: no trained model is released.
+MEG-Mamba-2 (`--model meg-mamba-2`) models all the parcels of a session together, to generate data with realistic connectivity. The current version is MEG-Mamba-2.1, described here. It is work in progress: no trained model is released.
 
 Two paths add up. The **private path** models each parcel from its own past, like MEG-Mamba, with the same weights for every parcel. The **coupling path** compresses the private features of all the parcels into one latent vector per time step, models the latent over time, and reads it out to every parcel as a residual.
 
@@ -93,8 +93,8 @@ There is no parcel embedding: only the encoder and read-out weights (`E_c`, `W_c
 | n_parcels / vocab | 54 (DK54) / 256 |
 | d_private / d_model | 256 / 1024 |
 | n_private_in / n_layers / n_private_out | 1 / 4 / 1 |
-| d_emb (session embedding) | 128 |
-| parameters | 75.9 M with 6,546 sessions |
+| d_emb (session embedding) | 64 |
+| parameters | 75.4 M with 6,546 sessions |
 | batch_size | 32 windows of all the parcels |
 
 Everything else (context, optimizer, learning rate schedule, session encoder) is as for MEG-Mamba. `distill` and `generate` take a MEG-Mamba-2 run in the same way.

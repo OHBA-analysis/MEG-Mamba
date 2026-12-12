@@ -50,7 +50,7 @@ CHECKPOINT_EVERY = 500  # steps between saves of latest.pt within an epoch
 # Defaults that differ between the models
 DEFAULTS = {
     "meg-mamba": dict(d_model=256, d_private=None, d_emb=32, batch_size=512),
-    "meg-mamba-2": dict(d_model=1024, d_private=256, d_emb=128, batch_size=32),
+    "meg-mamba-2": dict(d_model=1024, d_private=256, d_emb=64, batch_size=32),
 }
 
 
@@ -148,7 +148,7 @@ def parse_args():
                    help="meg-mamba-2: width of the private path (default: 256)")
     p.add_argument("--d-emb", type=int, default=None,
                    help="length of the session embedding, and of meg-mamba's parcel embedding "
-                        "(default: 32; meg-mamba-2: 128)")
+                        "(default: 32; meg-mamba-2: 64)")
     p.add_argument("--n-layers", type=int, default=4, help="layers; for meg-mamba-2 of the latent stack")
     p.add_argument("--seq-len", type=int, default=1000, help="tokens per training sequence (4 s at 250 Hz)")
     p.add_argument("--batch-size", type=int, default=None,
