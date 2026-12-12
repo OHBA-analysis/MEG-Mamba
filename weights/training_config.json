@@ -1,0 +1,15 @@
+{
+  "window_len": 16000,
+  "d_model": 256,
+  "d_emb": 32,
+  "n_layers": 4,
+  "seq_len": 1000,
+  "batch_size": 512,
+  "lr": 0.0001,
+  "warmup_steps": 2000,
+  "epochs": 3,
+  "seed": 42,
+  "n_parameters": 3481376,
+  "world_size": 2,
+  "mamba_ssm": "2.3.2.post1"
+}

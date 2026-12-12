@@ -1,0 +1,187 @@
+"""Token files, the session split and the training data loaders.
+
+A dataset is a directory with one file of tokens per session, ``<session>.npy``:
+``(n_samples, n_parcels)`` integers (``tokenizer.tokenize``). Sessions are numbered in the
+order of their sorted names.
+
+The split names two groups of sessions:
+
+- ``test``: never trained on or validated.
+- ``validation``: trained on, except one window each (``rollout_window``). Those
+  windows are the validation set.
+
+Every other session is trained on in full.
+
+Each training example is **one parcel's** token window: ``input_seq`` / ``target_seq``
+of shape ``(seq_len,)`` int64 (next-token targets are the input shifted by one), the
+integer ``channel_id`` and the integer ``session_id``.
+"""
+
+import json
+from pathlib import Path
+
+import h5py
+import numpy as np
+import torch
+from torch.utils.data import DataLoader, Dataset, DistributedSampler, Subset
+
+
+def list_sessions(data_dir):
+    """Sorted session names of a token directory."""
+    names = sorted(f.stem for f in Path(data_dir).iterdir() if f.suffix in (".npy", ".h5"))
+    if not names:
+        raise SystemExit(f"no .npy or .h5 token files in {data_dir}")
+    if len(set(names)) < len(names):
+        raise SystemExit(f"{data_dir}: a session has both a .npy and a .h5 file")
+    return names
+
+
+def read_tokens(data_dir, name):
+    """Tokens of session ``name``, (n_samples, n_parcels): ``<name>.npy``, or the
+    ``tokens`` dataset of ``<name>.h5``."""
+    path = Path(data_dir) / f"{name}.npy"
+    if path.exists():
+        return np.load(path)
+    with h5py.File(path.with_suffix(".h5"), "r") as h:
+        return h["tokens"][:]
+
+
+def load_tokens(data_dir, names):
+    """Load the tokens of the sessions ``names`` into RAM: a list of (n_samples,
+    n_parcels) uint8 arrays."""
+    store = [np.ascontiguousarray(read_tokens(data_dir, n), dtype=np.uint8) for n in names]
+    for name, tokens in zip(names, store):
+        if tokens.ndim != 2 or tokens.shape[1] != store[0].shape[-1]:
+            raise SystemExit(f"{data_dir}: {name} has shape {tokens.shape}, expected "
+                             f"(n_samples, {store[0].shape[-1]})")
+    print(f"Loaded {len(store)} sessions ({sum(t.size for t in store) / 1e9:.1f} GB of tokens)")
+    return store
+
+
+def draw_split(names, seed=0, frac=0.1):
+    """A random split: ``frac`` of the sessions for testing and as many for validation."""
+    n = max(1, round(frac * len(names)))
+    order = np.random.RandomState(seed).permutation(len(names))
+    return {"test": sorted(names[i] for i in order[:n]),
+            "validation": sorted(names[i] for i in order[n:2 * n])}
+
+
+def load_split(path, names):
+    """Read a split file: JSON with the lists ``test`` and ``validation`` of session names."""
+    split = json.loads(Path(path).read_text())
+    if set(split) != {"test", "validation"}:
+        raise SystemExit(f"{path}: expected the lists 'test' and 'validation', found {sorted(split)}")
+    split = {"test": sorted(split["test"]), "validation": sorted(split["validation"])}
+    missing = sorted(set(split["test"] + split["validation"]) - set(names))
+    if missing:
+        raise SystemExit(f"{path}: sessions not in the data directory: {missing[:5]}")
+    if set(split["test"]) & set(split["validation"]):
+        raise SystemExit(f"{path}: a session is in both test and validation")
+    return split
+
+
+def rollout_window(n_samples, length, index):
+    """``(start, stop)`` of the ``length``-token window of session ``index`` that is
+    held out of training and rolled out, or None if the session is shorter than
+    ``length``."""
+    if n_samples < length:
+        return None
+    start = int(np.random.RandomState(index).randint(0, n_samples - length + 1))
+    return start, start + length
+
+
+def free_stretches(n_samples, length, blocked):
+    """Where a ``length``-token stretch of a ``n_samples``-token recording can start
+    without touching any ``(start, stop)`` span in ``blocked``.
+
+    Returns ``[(first_start, n_starts), ...]``, one item per gap that fits a stretch.
+    """
+    out, pos = [], 0
+    for a, b in sorted(blocked) + [(n_samples, n_samples)]:
+        if a - pos >= length:
+            out.append((pos, a - pos - length + 1))
+        pos = max(pos, b)
+    return out
+
+
+class TokenDataset(Dataset):
+    """Per-parcel windows of ``seq_len`` tokens over a list of sessions.
+
+    Example index ``i`` maps to ``(window, parcel)`` via
+    ``window, parcel = divmod(i, n_parcels)``.
+    """
+
+    def __init__(self, tokens, session_ids, seq_len, only=None, exclude=None):
+        """``tokens``: list of (n_samples, n_parcels) arrays; ``session_ids``: the
+        session index of each. ``only`` / ``exclude``: optional ``{position in the
+        list: (start, stop)}``. A listed session's windows are taken from inside its
+        span only (starting at ``start``), or are dropped if they touch its span."""
+        self.tokens = tokens
+        self.session_ids = session_ids
+        self.seq_len = seq_len
+        self.n_parcels = tokens[0].shape[1]
+
+        # Non-overlapping windows (stride = seq_len). A window needs seq_len + 1
+        # tokens: the extra one is the final next-token target.
+        only, exclude = only or {}, exclude or {}
+        self.windows = []
+        for i, t in enumerate(tokens):
+            first, end = only.get(i, (0, len(t)))
+            cut = exclude.get(i)
+            for start in range(first, end - seq_len, seq_len):
+                if cut is not None and start < cut[1] and start + seq_len + 1 > cut[0]:
+                    continue
+                self.windows.append((i, start))
+
+    def __len__(self):
+        return len(self.windows) * self.n_parcels
+
+    def __getitem__(self, idx):
+        window_idx, channel = divmod(idx, self.n_parcels)
+        i, start = self.windows[window_idx]
+        seq = self.tokens[i][start:start + self.seq_len + 1, channel]
+        seq = torch.from_numpy(np.asarray(seq, dtype=np.int64))
+        return {
+            "input_seq": seq[:-1],
+            "target_seq": seq[1:],
+            "channel_id": channel,
+            "session_id": self.session_ids[i],
+        }
+
+
+def create_dataloaders(tokens, session_ids, spans, batch_size, seq_len, rank=0, world_size=1, seed=0):
+    """Train and validation DataLoaders.
+
+    ``tokens`` / ``session_ids``: the sessions that are trained on. ``spans``:
+    ``{position in the list: (start, stop)}``, the validation window of each
+    validation session: left out of training, and the validation set.
+
+    ``batch_size`` is the number of parcel-sequences per step. With ``world_size > 1``
+    it is the global batch: each of the ``world_size`` processes gets
+    ``batch_size / world_size`` examples per step from its own shard of a shuffled pass
+    (``DistributedSampler``; call ``train_loader.sampler.set_epoch``), and the validation
+    examples are split between the processes.
+
+    Returns ``(train_loader, val_loader)``.
+    """
+    train_ds = TokenDataset(tokens, session_ids, seq_len, exclude=spans)
+    val_ds = TokenDataset(tokens, session_ids, seq_len,
+                          only={i: spans.get(i, (0, 0)) for i in range(len(tokens))})
+    print(f"Train: {len(tokens)} sessions, minus the validation window of {len(spans)} | Val: those "
+          f"windows | {len(train_ds)} train / {len(val_ds)} val parcel-sequences "
+          f"(seq_len={seq_len}, batch={batch_size})")
+
+    if world_size == 1:
+        train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, drop_last=True)
+        val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False)
+        return train_loader, val_loader
+
+    if batch_size % world_size:
+        raise ValueError(f"batch_size {batch_size} is not divisible by {world_size} processes")
+    per_rank = batch_size // world_size
+    sampler = DistributedSampler(train_ds, num_replicas=world_size, rank=rank, shuffle=True,
+                                 seed=seed, drop_last=True)
+    train_loader = DataLoader(train_ds, batch_size=per_rank, sampler=sampler, drop_last=True)
+    val_shard = Subset(val_ds, range(rank, len(val_ds), world_size))
+    val_loader = DataLoader(val_shard, batch_size=per_rank, shuffle=False)
+    return train_loader, val_loader

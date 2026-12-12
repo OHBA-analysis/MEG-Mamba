@@ -1,0 +1,14 @@
+{
+  "n_parcels": 100,
+  "vocab_size": 256,
+  "d_model": 256,
+  "d_emb": 32,
+  "n_layers": 4,
+  "d_state": 64,
+  "expand": 2,
+  "headdim": 64,
+  "mimo_rank": 4,
+  "is_outproj_norm": true,
+  "loss_start": 50,
+  "n_sessions": 0
+}

@@ -1,0 +1,24 @@
+{
+  "encoder": {
+    "n_parcels": 100,
+    "vocab_size": 256,
+    "d_emb": 32,
+    "width": 64,
+    "kernel": 9,
+    "strides": [
+      4,
+      4,
+      2,
+      1
+    ]
+  },
+  "checkpoint": "model.pt",
+  "ref_len": 15000,
+  "sessions": 32,
+  "parcels": 16,
+  "steps": 5000,
+  "lr": 0.0003,
+  "warmup_steps": 200,
+  "seed": 42,
+  "mamba_ssm": "2.3.2.post1"
+}
