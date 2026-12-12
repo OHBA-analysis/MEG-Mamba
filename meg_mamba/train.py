@@ -23,6 +23,7 @@ Example (the defaults are the released recipe):
 
 import argparse
 import builtins
+import itertools
 import json
 import math
 import os
@@ -78,9 +79,13 @@ class BatchLoss(torch.nn.Module):
         return self.model.batch_loss(batch)
 
 
-def save_checkpoint(path, model, optimizer, epoch, global_step):
+def save_checkpoint(path, model, optimizer, epoch, it, global_step, rng_state):
     """Write a training checkpoint to ``path`` via a temporary file, so an interrupted save
-    leaves the previous checkpoint intact."""
+    leaves the previous checkpoint intact.
+
+    ``epoch``: epochs completed; ``it``: steps taken of the next one; ``rng_state``: the
+    state of torch's CPU generator at the start of that epoch, which sets its data order
+    on one GPU."""
     path = Path(path)
     tmp = path.with_name(path.name + ".tmp")
     torch.save(
@@ -88,8 +93,9 @@ def save_checkpoint(path, model, optimizer, epoch, global_step):
             "model": model.state_dict(),
             "optimizer": optimizer.state_dict(),
             "epoch": epoch,
+            "it": it,
             "global_step": global_step,
-            "torch_rng_state": torch.get_rng_state(),
+            "torch_rng_state": rng_state,
             "cuda_rng_state": torch.cuda.get_rng_state(),
         },
         tmp,
@@ -265,7 +271,7 @@ def main():
     total_steps = args.epochs * steps_per_epoch
 
     # Resume
-    start_epoch, global_step = 0, 0
+    start_epoch, start_it, global_step = 0, 0, 0
     metrics_log = []
     latest_path = out / "latest.pt"
     if latest_path.exists():
@@ -273,6 +279,7 @@ def main():
         model.load_state_dict(ckpt["model"])
         optimizer.load_state_dict(ckpt["optimizer"])
         start_epoch = ckpt["epoch"]  # epochs completed so far
+        start_it = ckpt.get("it", 0)  # steps taken of the next epoch
         global_step = ckpt["global_step"]
         torch.set_rng_state(ckpt["torch_rng_state"].cpu())
         torch.cuda.set_rng_state(ckpt["cuda_rng_state"].cpu())
@@ -280,7 +287,7 @@ def main():
             # Rows of completed epochs only: a crash between the metrics write and the
             # end-of-epoch checkpoint leaves a row for the epoch that is run again.
             metrics_log = json.loads((out / "metrics.json").read_text())[:start_epoch]
-        print(f"Resuming at epoch {start_epoch + 1} (global_step {global_step})")
+        print(f"Resuming at epoch {start_epoch + 1}, step {start_it} (global_step {global_step})")
 
     print(f"{steps_per_epoch} steps/epoch, {args.warmup_steps} warmup steps, LR {args.lr} (warmup → "
           f"constant, then cosine to zero from step {total_steps - steps_per_epoch} to {total_steps})")
@@ -288,13 +295,15 @@ def main():
     model.train()
     for epoch in range(start_epoch + 1, args.epochs + 1):  # epochs are 1-indexed
         t0 = time.time()
+        rng_state = torch.get_rng_state()
         if distributed:
             train_loader.sampler.set_epoch(epoch)
         torch.cuda.reset_peak_memory_stats()
         run_ce, run_top1, gnorm_sum, gnorm_max = 0.0, 0.0, 0.0, 0.0
-        t_log = time.time()
+        t_log, last_log = time.time(), start_it
         lr = args.lr
-        for it, batch in enumerate(train_loader):
+        # A resumed epoch has the same data order: skip the steps already taken
+        for it, batch in enumerate(itertools.islice(train_loader, start_it, None), start_it):
             lr = get_lr((epoch - 1) * steps_per_epoch + it, args.warmup_steps, args.lr, total_steps,
                         steps_per_epoch)
             for g in optimizer.param_groups:
@@ -314,19 +323,19 @@ def main():
             gnorm_sum += gnorm
             gnorm_max = max(gnorm_max, gnorm)
 
-            # latest.pt records the epochs completed, so a resume runs the epoch in
-            # progress again from its start with these weights. global_step counts
-            # every optimizer step taken.
             if main_process and global_step % CHECKPOINT_EVERY == 0:
-                save_checkpoint(latest_path, model, optimizer, epoch - 1, global_step)
+                save_checkpoint(latest_path, model, optimizer, epoch - 1, it + 1, global_step, rng_state)
 
             if it % LOG_EVERY == 0:
                 now = time.time()
-                s_step = (now - t_log) / (LOG_EVERY if it else 1)
-                t_log = now
+                s_step = (now - t_log) / max(1, it - last_log)
+                t_log, last_log = now, it
                 print(f"e{epoch} it{it}/{steps_per_epoch} ce {m['ce']:.4f} top1 {m['top1_acc']:.3f} "
-                      f"lr {lr:.2e} gnorm {gnorm:.2f} {s_step:.3f} s/step")
+                      f"lr {lr:.2e} gnorm {gnorm:.2f} {s_step:.3f} s/step "
+                      f"peak {torch.cuda.max_memory_allocated() / 1e9:.1f} GB")
 
+        n_steps = max(1, steps_per_epoch - start_it)  # in this job
+        start_it = 0
         t_train = time.time() - t0
         peak_gb = torch.cuda.max_memory_allocated() / 1e9
         val = evaluate(model, val_loader, device, distributed)
@@ -334,14 +343,14 @@ def main():
             sums = torch.tensor([run_ce, run_top1], dtype=torch.float64, device=device)
             dist.all_reduce(sums)
             run_ce, run_top1 = (sums / world_size).tolist()
-        train_ce = run_ce / max(1, steps_per_epoch)
-        train_top1 = run_top1 / max(1, steps_per_epoch)
-        gnorm_mean = gnorm_sum / max(1, steps_per_epoch)
+        train_ce = run_ce / n_steps
+        train_top1 = run_top1 / n_steps
+        gnorm_mean = gnorm_sum / n_steps
         dt = time.time() - t0
         print(f"== epoch {epoch}: train_ce {train_ce:.4f} train_top1 {train_top1:.3f} "
               f"val_ce {val['val_ce']:.4f} val_top1 {val['val_top1']:.3f} "
               f"val_ent {val['val_entropy']:.3f} gnorm~{gnorm_mean:.2f} "
-              f"({dt:.0f}s, {t_train / max(1, steps_per_epoch):.3f} s/step, peak {peak_gb:.1f} GB) ==")
+              f"({dt:.0f}s, {t_train / n_steps:.3f} s/step, peak {peak_gb:.1f} GB) ==")
         metrics_log.append({
             "epoch": epoch,
             "train_ce": train_ce,
@@ -351,13 +360,13 @@ def main():
             "lr": lr,
             **val,
             "time_s": dt,
-            "s_per_step": t_train / max(1, steps_per_epoch),
+            "s_per_step": t_train / n_steps,
             "peak_gpu_gb": peak_gb,
         })
         if main_process:
             (out / "metrics.json").write_text(json.dumps(metrics_log, indent=2))
-            save_checkpoint(latest_path, model, optimizer, epoch, global_step)
-            save_checkpoint(out / f"snapshot_e{epoch}.pt", model, optimizer, epoch, global_step)
+            for path in (latest_path, out / f"snapshot_e{epoch}.pt"):
+                save_checkpoint(path, model, optimizer, epoch, 0, global_step, torch.get_rng_state())
 
     print(f"Done — {out}")
     if distributed:
