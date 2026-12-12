@@ -14,7 +14,9 @@ Every other session is trained on in full.
 
 Each training example is **one parcel's** token window: ``input_seq`` / ``target_seq``
 of shape ``(seq_len,)`` int64 (next-token targets are the input shifted by one), the
-integer ``channel_id`` and the integer ``session_id``.
+integer ``channel_id`` and the integer ``session_id``. With ``joint`` (MEG-Mamba-2) it is
+the window of **all the channels**: ``input_seq`` / ``target_seq`` of shape
+``(seq_len, n_parcels)`` and the ``session_id``.
 """
 
 import json
@@ -105,13 +107,14 @@ def free_stretches(n_samples, length, blocked):
 
 
 class TokenDataset(Dataset):
-    """Per-parcel windows of ``seq_len`` tokens over a list of sessions.
+    """Windows of ``seq_len`` tokens over a list of sessions, per parcel or (``joint``) of
+    all the parcels together.
 
-    Example index ``i`` maps to ``(window, parcel)`` via
-    ``window, parcel = divmod(i, n_parcels)``.
+    Per parcel, example index ``i`` maps to ``(window, parcel)`` via
+    ``window, parcel = divmod(i, n_parcels)``. With ``joint``, example ``i`` is window ``i``.
     """
 
-    def __init__(self, tokens, session_ids, seq_len, only=None, exclude=None):
+    def __init__(self, tokens, session_ids, seq_len, only=None, exclude=None, joint=False):
         """``tokens``: list of (n_samples, n_parcels) arrays; ``session_ids``: the
         session index of each. ``only`` / ``exclude``: optional ``{position in the
         list: (start, stop)}``. A listed session's windows are taken from inside its
@@ -119,6 +122,7 @@ class TokenDataset(Dataset):
         self.tokens = tokens
         self.session_ids = session_ids
         self.seq_len = seq_len
+        self.joint = joint
         self.n_parcels = tokens[0].shape[1]
 
         # Non-overlapping windows (stride = seq_len). A window needs seq_len + 1
@@ -134,9 +138,13 @@ class TokenDataset(Dataset):
                 self.windows.append((i, start))
 
     def __len__(self):
-        return len(self.windows) * self.n_parcels
+        return len(self.windows) * (1 if self.joint else self.n_parcels)
 
     def __getitem__(self, idx):
+        if self.joint:
+            i, start = self.windows[idx]
+            seq = torch.from_numpy(np.asarray(self.tokens[i][start:start + self.seq_len + 1], dtype=np.int64))
+            return {"input_seq": seq[:-1], "target_seq": seq[1:], "session_id": self.session_ids[i]}
         window_idx, channel = divmod(idx, self.n_parcels)
         i, start = self.windows[window_idx]
         seq = self.tokens[i][start:start + self.seq_len + 1, channel]
@@ -149,14 +157,16 @@ class TokenDataset(Dataset):
         }
 
 
-def create_dataloaders(tokens, session_ids, spans, batch_size, seq_len, rank=0, world_size=1, seed=0):
+def create_dataloaders(tokens, session_ids, spans, batch_size, seq_len, rank=0, world_size=1, seed=0,
+                       joint=False):
     """Train and validation DataLoaders.
 
     ``tokens`` / ``session_ids``: the sessions that are trained on. ``spans``:
     ``{position in the list: (start, stop)}``, the validation window of each
     validation session: left out of training, and the validation set.
 
-    ``batch_size`` is the number of parcel-sequences per step. With ``world_size > 1``
+    ``batch_size`` is the number of examples per step: parcel-sequences, or windows of
+    all the parcels with ``joint``. With ``world_size > 1``
     it is the global batch: each of the ``world_size`` processes gets
     ``batch_size / world_size`` examples per step from its own shard of a shuffled pass
     (``DistributedSampler``; call ``train_loader.sampler.set_epoch``), and the validation
@@ -164,11 +174,11 @@ def create_dataloaders(tokens, session_ids, spans, batch_size, seq_len, rank=0, 
 
     Returns ``(train_loader, val_loader)``.
     """
-    train_ds = TokenDataset(tokens, session_ids, seq_len, exclude=spans)
+    train_ds = TokenDataset(tokens, session_ids, seq_len, exclude=spans, joint=joint)
     val_ds = TokenDataset(tokens, session_ids, seq_len,
-                          only={i: spans.get(i, (0, 0)) for i in range(len(tokens))})
+                          only={i: spans.get(i, (0, 0)) for i in range(len(tokens))}, joint=joint)
     print(f"Train: {len(tokens)} sessions, minus the validation window of {len(spans)} | Val: those "
-          f"windows | {len(train_ds)} train / {len(val_ds)} val parcel-sequences "
+          f"windows | {len(train_ds)} train / {len(val_ds)} val {'windows' if joint else 'parcel-sequences'} "
           f"(seq_len={seq_len}, batch={batch_size})")
 
     if world_size == 1:

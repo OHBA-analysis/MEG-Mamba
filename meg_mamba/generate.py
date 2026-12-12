@@ -1,7 +1,8 @@
 """Generate token rollouts.
 
 For each session we take its rollout window (``data.rollout_window``), condition on the first ``--n-context`` real tokens of that window, then
-generate the rest of the window autoregressively, one parcel at a time. Saves one
+generate the rest of the window autoregressively: one parcel at a time, or all the parcels
+together for MEG-Mamba-2. Saves one
 ``<session>_gen.npz`` per session with the ``generated`` and ``real`` tokens,
 ``(window_len, n_parcels)``; ``generated`` starts with the context.
 
@@ -28,7 +29,7 @@ import torch
 from mamba_ssm.utils.generation import InferenceParams
 
 from .data import free_stretches, read_tokens, rollout_window
-from .model import load_model, load_session_encoder
+from .model import MEGMamba2, load_model, load_session_encoder
 
 
 def reference_pieces(n_samples, window, ref_len, min_len):
@@ -110,6 +111,48 @@ def generate(model, context, channel_ids, n_generate, session_ids=None, session_
     return torch.cat([context, torch.stack(out, dim=1)], dim=1)
 
 
+@torch.no_grad()
+def generate_joint(model, context, n_generate, session_ids=None, session_embedding=None, seed=0):
+    """Rollout of MEG-Mamba-2 with O(1)-per-step state caching: at each step one token per
+    channel is sampled, and all of them are the input of the next step.
+
+    Args:
+        context:     (B, n_ctx, C) int tokens of all the channels of B sessions.
+        n_generate:  number of new time steps.
+        session_ids: (B,) int session indices, for sessions the model was trained on.
+        session_embedding: (B, d_emb) session embeddings, used instead of ``session_ids``
+            (``encode_session``).
+        seed:        seed of the sampling.
+
+    Returns:
+        (B, n_ctx + n_generate, C) int tokens (context followed by generations).
+    """
+    model.eval()
+    device = next(model.parameters()).device
+    context = context.to(device).long()
+    if session_embedding is None:
+        session_ids = session_ids.to(device).long()
+    else:
+        session_ids, session_embedding = None, session_embedding.to(device)
+    B, n_ctx, C = context.shape
+    rng = torch.Generator(device=device).manual_seed(seed)
+
+    def sample(logits):  # (B, C, V) → (B, 1, C)
+        return torch.multinomial(logits.flatten(0, 1).softmax(dim=-1), 1, generator=rng).view(B, 1, C)
+
+    # The batch size of the cache differs between the private and the latent layers; each
+    # layer allocates its own.
+    inference_params = InferenceParams(max_seqlen=n_ctx + n_generate, max_batch_size=B * C)
+    logits = model(context, session_ids, session_embedding, inference_params=inference_params)
+    inference_params.seqlen_offset = n_ctx
+    out = [sample(logits[:, -1])]
+    for _ in range(n_generate - 1):
+        logits = model(out[-1], session_ids, session_embedding, inference_params=inference_params)
+        inference_params.seqlen_offset += 1
+        out.append(sample(logits[:, 0]))
+    return torch.cat([context, *out], dim=1)
+
+
 def main():
     p = argparse.ArgumentParser(description="Generate rollouts.")
     p.add_argument("--run", required=True, help="run directory of train.py")
@@ -185,28 +228,35 @@ def main():
                 pieces = reference_pieces(len(tokens), window, encoder_config["ref_len"], encoder.receptive_field)
                 embeddings.append(encode_session(encoder, tokens, pieces))
                 n_ref.append(sum(b - a for a, b in pieces))
-            contexts.append(seg[:args.n_context].T)  # (C, n_ctx)
+            contexts.append(seg[:args.n_context])  # (n_ctx, C)
             reals.append(seg)
             done.append(name)
         if not done:
             continue
 
         B = len(done)
-        gen = generate(
-            model,
-            torch.from_numpy(np.stack(contexts)).reshape(B * C, args.n_context),
-            torch.arange(C).repeat(B),
-            n_generate,
-            session_ids=torch.tensor([index[name] for name in done]).repeat_interleave(C),
-            session_embedding=torch.stack(embeddings).repeat_interleave(C, 0) if use_encoder else None,
-            seed=args.seed + chunk_idx,
-        )
-        gen = gen.cpu().numpy().reshape(B, C, window_len)
+        context = torch.from_numpy(np.stack(contexts))  # (B, n_ctx, C)
+        session_ids = torch.tensor([index[name] for name in done])
+        embedding = torch.stack(embeddings) if use_encoder else None
+        seed = args.seed + chunk_idx
+        if isinstance(model, MEGMamba2):
+            gen = generate_joint(model, context, n_generate, session_ids, embedding, seed)
+        else:
+            gen = generate(
+                model,
+                context.transpose(1, 2).reshape(B * C, args.n_context),
+                torch.arange(C).repeat(B),
+                n_generate,
+                session_ids=session_ids.repeat_interleave(C),
+                session_embedding=embedding.repeat_interleave(C, 0) if use_encoder else None,
+                seed=seed,
+            ).view(B, C, window_len).transpose(1, 2)
+        gen = gen.cpu().numpy()  # (B, window_len, C)
 
         for j, name in enumerate(done):
             np.savez(
                 out / f"{name}_gen.npz",
-                generated=gen[j].T.astype(np.uint8),  # (window_len, C)
+                generated=gen[j].astype(np.uint8),  # (window_len, C)
                 real=reals[j].astype(np.uint8),
                 session=name, n_context=args.n_context,
                 **({"n_reference": n_ref[j]} if use_encoder else {}),

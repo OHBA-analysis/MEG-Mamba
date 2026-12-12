@@ -1,4 +1,4 @@
-"""Train MEG-Mamba.
+"""Train MEG-Mamba, or MEG-Mamba-2 (``--model meg-mamba-2``).
 
 Next-token training with bf16 autocast and AdamW. The learning rate warms up linearly,
 stays constant, then follows a cosine to zero over the last epoch. One GPU with
@@ -18,6 +18,7 @@ session names in index order and the split), ``metrics.json`` (one row per epoch
 Example (the defaults are the released recipe):
 
     python -m meg_mamba.train --data tokens/ --out runs/meg-mamba
+    python -m meg_mamba.train --model meg-mamba-2 --data tokens/ --out runs/meg-mamba-2
 """
 
 import argparse
@@ -37,7 +38,7 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
 
 from .data import create_dataloaders, draw_split, list_sessions, load_split, load_tokens, rollout_window
-from .model import MEGMamba
+from .model import MEGMamba, MEGMamba2
 from .tokenizer import N_TOKENS
 
 WEIGHT_DECAY = 0.01
@@ -45,6 +46,12 @@ BETAS = (0.9, 0.95)
 GRAD_CLIP = 1.0
 LOG_EVERY = 50
 CHECKPOINT_EVERY = 500  # steps between saves of latest.pt within an epoch
+
+# Defaults that differ between the models
+DEFAULTS = {
+    "meg-mamba": dict(d_model=256, d_private=None, d_emb=32, batch_size=512),
+    "meg-mamba-2": dict(d_model=1024, d_private=256, d_emb=128, batch_size=32),
+}
 
 
 def get_lr(step, warmup_steps, max_lr, total_steps, decay_steps):
@@ -126,6 +133,7 @@ def parse_args():
     if sys.argv[1:2] == ["--"]:
         del sys.argv[1]
     p = argparse.ArgumentParser(description="Train MEG-Mamba.")
+    p.add_argument("--model", choices=list(DEFAULTS), default="meg-mamba")
     p.add_argument("--data", required=True, help="directory of <session>.npy token files")
     p.add_argument("--out", required=True, help="run directory to write to")
     p.add_argument("--split", default=None,
@@ -134,12 +142,18 @@ def parse_args():
     p.add_argument("--window-len", type=int, default=16000,
                    help="tokens of the window held out of each validation session "
                         "(a 4 s prompt + 60 s at 250 Hz)")
-    p.add_argument("--d-model", type=int, default=256)
-    p.add_argument("--d-emb", type=int, default=32, help="length of the parcel and session embeddings")
-    p.add_argument("--n-layers", type=int, default=4)
+    p.add_argument("--d-model", type=int, default=None,
+                   help="width; for meg-mamba-2 of the latent stack (default: 256; meg-mamba-2: 1024)")
+    p.add_argument("--d-private", type=int, default=None,
+                   help="meg-mamba-2: width of the private path (default: 256)")
+    p.add_argument("--d-emb", type=int, default=None,
+                   help="length of the session embedding, and of meg-mamba's parcel embedding "
+                        "(default: 32; meg-mamba-2: 128)")
+    p.add_argument("--n-layers", type=int, default=4, help="layers; for meg-mamba-2 of the latent stack")
     p.add_argument("--seq-len", type=int, default=1000, help="tokens per training sequence (4 s at 250 Hz)")
-    p.add_argument("--batch-size", type=int, default=512,
-                   help="parcel-sequences per step (the global batch, split evenly between the GPUs)")
+    p.add_argument("--batch-size", type=int, default=None,
+                   help="the global batch, split evenly between the GPUs: parcel-sequences per step "
+                        "(default: 512), or for meg-mamba-2 windows of all the parcels (default: 32)")
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--warmup-steps", type=int, default=2000)
     p.add_argument("--epochs", type=int, default=3,
@@ -147,7 +161,13 @@ def parse_args():
     p.add_argument("--seed", type=int, default=42,
                    help="seed for the weight init and the data order. The Mamba-3 GPU kernels are "
                         "not bitwise deterministic, so runs repeat closely but not exactly.")
-    return p.parse_args()
+    args = p.parse_args()
+    if args.model == "meg-mamba" and args.d_private is not None:
+        p.error("--d-private is for --model meg-mamba-2")
+    for name, value in DEFAULTS[args.model].items():
+        if getattr(args, name) is None:
+            setattr(args, name, value)
+    return args
 
 
 def main():
@@ -208,21 +228,25 @@ def main():
 
     train_loader, val_loader = create_dataloaders(
         tokens, session_ids, spans, args.batch_size, args.seq_len,
-        rank=rank, world_size=world_size, seed=args.seed)
+        rank=rank, world_size=world_size, seed=args.seed, joint=args.model == "meg-mamba-2")
 
     # Model
-    model = MEGMamba(n_parcels=tokens[0].shape[1], vocab_size=N_TOKENS, d_model=args.d_model,
-                     d_emb=args.d_emb, n_layers=args.n_layers, n_sessions=len(names)).to(device)
+    size = dict(n_sessions=len(names), n_parcels=tokens[0].shape[1], vocab_size=N_TOKENS,
+                d_model=args.d_model, d_emb=args.d_emb, n_layers=args.n_layers)
+    if args.model == "meg-mamba-2":
+        model = MEGMamba2(**size, d_private=args.d_private).to(device)
+    else:
+        model = MEGMamba(**size).to(device)
     step_loss = BatchLoss(model)
     if distributed:
         step_loss = DistributedDataParallel(step_loss, device_ids=[device.index], broadcast_buffers=False)
 
     n_params = sum(p.numel() for p in model.parameters())
-    print(f"MEG-Mamba: {n_params / 1e6:.2f}M params | {len(names)} sessions: {len(split['test'])} "
+    print(f"{args.model}: {n_params / 1e6:.2f}M params | {len(names)} sessions: {len(split['test'])} "
           f"test, {len(spans)} with a validation window | {world_size} GPU(s)")
 
     if main_process:
-        (out / "model_config.json").write_text(json.dumps(model.config, indent=2))
+        (out / "model_config.json").write_text(json.dumps({"model": args.model, **model.config}, indent=2))
         record = {**vars(args), **held_out,
                   "n_parameters": n_params, "world_size": world_size, "mamba_ssm": mamba_ssm.__version__}
         (out / "training_config.json").write_text(json.dumps(record, indent=2))

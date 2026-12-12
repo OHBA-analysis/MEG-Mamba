@@ -67,6 +67,38 @@ Session encoder   reference tokens (S, P, R) → session embedding (S, d_emb)
 | reference | stretches of 15,000 tokens (60 s) of all parcels, averaged over the session |
 | training | mean squared error to the learned session embeddings, 5,000 steps of 32 sessions × 16 random parcels, AdamW, LR 3e-4 with 200 warmup steps then cosine to zero, ~10 min on 1× GH200 |
 
+## MEG-Mamba-2
+
+MEG-Mamba-2 (`--model meg-mamba-2`) models all the parcels of a session together, to generate data with realistic connectivity. It is work in progress: no trained model is released.
+
+Two paths add up. The **private path** models each parcel from its own past, like MEG-Mamba, with the same weights for every parcel. The **coupling path** compresses the private features of all the parcels into one latent vector per time step, models the latent over time, and reads it out to every parcel as a residual.
+
+```
+Inputs       tokens (B, L, C)    session embedding s (B, d_emb)
+
+Private in   h_c = token_emb[x_c] + P·s                         → (B·C, L, d_private)
+             × n_private_in   [ Mamba-3 + FFN ]
+Encoder      g = Σ_c E_c·RMSNorm(h_c) + Q·s                     → (B, L, d_model)
+Latent       × n_layers       [ Mamba-3 + FFN ], RMSNorm
+Read-out     r_c = W_c·( g ⊙ (1 + G·s) )                        → (B·C, L, d_private)
+Private out  u_c = h_c + r_c
+             × n_private_out  [ Mamba-3 + FFN ]
+Head         logits = Linear( RMSNorm(u_c) )                    → (B, L, C, V)
+```
+
+There is no parcel embedding: only the encoder and read-out weights (`E_c`, `W_c`, one matrix per parcel) tell the parcels apart. `W` and `G` start at zero, so training starts from a model with no coupling. Each time step samples one token per parcel, independently given the past of all the parcels.
+
+| Setting | Value |
+|---|---|
+| n_parcels / vocab | 54 (DK54) / 256 |
+| d_private / d_model | 256 / 1024 |
+| n_private_in / n_layers / n_private_out | 1 / 4 / 1 |
+| d_emb (session embedding) | 128 |
+| parameters | 75.9 M with 6,546 sessions |
+| batch_size | 32 windows of all the parcels |
+
+Everything else (context, optimizer, learning rate schedule, session encoder) is as for MEG-Mamba. `distill` and `generate` take a MEG-Mamba-2 run in the same way.
+
 ## Setup
 
 The environment is `mamba3` (PyTorch 2.11/cu128, `mamba_ssm` 2.3.2.post1 @ `e9594ce`); see [envs/README.md](envs/README.md):
@@ -214,7 +246,7 @@ Practical constraints for the Mamba-3 MIMO kernels (TileLang) on A100 (sm_80), L
 ```
 meg_mamba/
   tokenizer.py             # mu-law tokenize / detokenize
-  model.py                 # MEGMamba, SessionEncoder, load_model(), load_session_encoder()
+  model.py                 # MEGMamba, MEGMamba2, SessionEncoder, load_model(), load_session_encoder()
   data.py                  # token files, the session split, data loaders
   train.py                 # training on one or several GPUs
   distill.py               # train the session encoder of a trained model
