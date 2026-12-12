@@ -2,7 +2,8 @@
 
 A dataset is a directory with one file of tokens per session, ``<session>.npy``:
 ``(n_samples, n_parcels)`` integers (``tokenizer.tokenize``). Sessions are numbered in the
-order of their sorted names.
+order of their sorted names. The files are memory-mapped, so the processes of a multi-GPU
+job share one copy in RAM.
 
 The split names two groups of sessions:
 
@@ -22,7 +23,6 @@ the window of **all the channels**: ``input_seq`` / ``target_seq`` of shape
 import json
 from pathlib import Path
 
-import h5py
 import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset, DistributedSampler, Subset
@@ -30,28 +30,26 @@ from torch.utils.data import DataLoader, Dataset, DistributedSampler, Subset
 
 def list_sessions(data_dir):
     """Sorted session names of a token directory."""
-    names = sorted(f.stem for f in Path(data_dir).iterdir() if f.suffix in (".npy", ".h5"))
+    names = sorted(f.stem for f in Path(data_dir).glob("*.npy"))
     if not names:
-        raise SystemExit(f"no .npy or .h5 token files in {data_dir}")
-    if len(set(names)) < len(names):
-        raise SystemExit(f"{data_dir}: a session has both a .npy and a .h5 file")
+        raise SystemExit(f"no .npy token files in {data_dir}")
     return names
 
 
 def read_tokens(data_dir, name):
-    """Tokens of session ``name``, (n_samples, n_parcels): ``<name>.npy``, or the
-    ``tokens`` dataset of ``<name>.h5``."""
-    path = Path(data_dir) / f"{name}.npy"
-    if path.exists():
-        return np.load(path)
-    with h5py.File(path.with_suffix(".h5"), "r") as h:
-        return h["tokens"][:]
+    """Tokens of session ``name``, (n_samples, n_parcels), memory-mapped read-only."""
+    return np.load(Path(data_dir) / f"{name}.npy", mmap_mode="r")
 
 
 def load_tokens(data_dir, names):
-    """Load the tokens of the sessions ``names`` into RAM: a list of (n_samples,
-    n_parcels) uint8 arrays."""
-    store = [np.ascontiguousarray(read_tokens(data_dir, n), dtype=np.uint8) for n in names]
+    """Tokens of the sessions ``names``: a list of memory-mapped (n_samples, n_parcels)
+    arrays. Each file is read through once, so that training finds it in the page cache."""
+    store = []
+    for name in names:
+        with open(Path(data_dir) / f"{name}.npy", "rb") as f:
+            while f.read(1 << 26):
+                pass
+        store.append(read_tokens(data_dir, name))
     for name, tokens in zip(names, store):
         if tokens.ndim != 2 or tokens.shape[1] != store[0].shape[-1]:
             raise SystemExit(f"{data_dir}: {name} has shape {tokens.shape}, expected "
