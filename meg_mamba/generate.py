@@ -114,10 +114,10 @@ def generate(model, context, channel_ids, n_generate, session_ids=None, session_
 @torch.no_grad()
 def generate_joint(model, context, n_generate, session_ids=None, session_embedding=None, seed=0):
     """Rollout of MEG-Mamba-2 with O(1)-per-step state caching: at each step one token per
-    channel is sampled, and all of them are the input of the next step.
+    parcel is sampled, and all of them are the input of the next step.
 
     Args:
-        context:     (B, n_ctx, C) int tokens of all the channels of B sessions.
+        context:     (B, n_ctx, C) int tokens of all the parcels of B sessions.
         n_generate:  number of new time steps.
         session_ids: (B,) int session indices, for sessions the model was trained on.
         session_embedding: (B, d_emb) session embeddings, used instead of ``session_ids``

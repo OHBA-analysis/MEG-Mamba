@@ -16,7 +16,7 @@ Every other session is trained on in full.
 Each training example is **one parcel's** token window: ``input_seq`` / ``target_seq``
 of shape ``(seq_len,)`` int64 (next-token targets are the input shifted by one), the
 integer ``channel_id`` and the integer ``session_id``. With ``joint`` (MEG-Mamba-2) it is
-the window of **all the channels**: ``input_seq`` / ``target_seq`` of shape
+the window of **all the parcels**: ``input_seq`` / ``target_seq`` of shape
 ``(seq_len, n_parcels)`` and the ``session_id``.
 """
 

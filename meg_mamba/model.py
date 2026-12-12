@@ -16,7 +16,7 @@ The session embedding of a session the model was trained on is a learned vector
 computes it from the session's own tokens; it is trained after the model
 (``distill.py``) to give the learned vectors.
 
-**MEG-Mamba-2** (``MEGMamba2``) models all the channels of a session together; see the
+**MEG-Mamba-2** (``MEGMamba2``) models all the parcels of a session together; see the
 class. Its session embeddings work the same way.
 
 ``load_model`` loads either model from a run directory, and ``load_session_encoder`` its
@@ -381,15 +381,15 @@ class Layer(nn.Module):
 
 
 class MEGMamba2(NextTokenModel):
-    """MEG-Mamba-2: an autoregressive model with coupled channels.
+    """MEG-Mamba-2: an autoregressive model with coupled parcels.
 
-    Each example is a window of all the channels of a session. Two paths add up:
+    Each example is a window of all the parcels of a session. Two paths add up:
 
-    - the **private path** models each channel from its own past, with the same weights for
-      every channel;
-    - the **coupling path** compresses the private features of all the channels at a time
+    - the **private path** models each parcel from its own past, with the same weights for
+      every parcel;
+    - the **coupling path** compresses the private features of all the parcels at a time
       step into one latent vector, models the latent over time, and reads it out to every
-      channel as a residual on the private path.
+      parcel as a residual on the private path.
 
     ::
 
@@ -403,9 +403,9 @@ class MEGMamba2(NextTokenModel):
                         [ Mamba-3 + FFN ] * n_private_out
                         RMSNorm → Linear head                                  (B, L, C, V) logits
 
-    There is no channel embedding: only ``E_c`` and ``W_c`` (one matrix per channel each, the
-    weights of ``encoder`` and ``readout``) tell the channels apart. ``Q·s`` read out through
-    ``W_c`` is an offset for each session and channel, and the gain ``1 + G·s`` scales each
+    There is no parcel embedding: only ``E_c`` and ``W_c`` (one matrix per parcel each, the
+    weights of ``encoder`` and ``readout``) tell the parcels apart. ``Q·s`` read out through
+    ``W_c`` is an offset for each session and parcel, and the gain ``1 + G·s`` scales each
     latent dimension by session. ``W`` and ``G`` start at zero, so training starts from a
     model with no coupling.
 
@@ -463,12 +463,12 @@ class MEGMamba2(NextTokenModel):
         self.private_norm = RMSNorm(d_private)
 
         # Coupling path
-        self.encoder = nn.Linear(n_parcels * d_private, d_model)  # E_c: d_private columns per channel
+        self.encoder = nn.Linear(n_parcels * d_private, d_model)  # E_c: d_private columns per parcel
         self.session_to_latent = nn.Linear(d_emb, d_model, bias=False)  # Q
         self.latent = layers(n_layers, d_model, n_private_in)
         self.latent_norm = RMSNorm(d_model)
         self.session_to_gain = nn.Linear(d_emb, d_model, bias=False)  # G
-        self.readout = nn.Linear(d_model, n_parcels * d_private)  # W_c: d_private rows per channel
+        self.readout = nn.Linear(d_model, n_parcels * d_private)  # W_c: d_private rows per parcel
 
         # Private path, after the read-out
         self.private_out = layers(n_private_out, d_private, n_private_in + n_layers)
@@ -501,7 +501,7 @@ class MEGMamba2(NextTokenModel):
     def forward(self, tokens, session_ids=None, session_embedding=None, inference_params=None):
         """
         Args:
-            tokens: (B, L, C) int tokens in [0, vocab_size), all the channels of B sessions.
+            tokens: (B, L, C) int tokens in [0, vocab_size), all the parcels of B sessions.
             session_ids: (B,) int session index, for sessions the model was trained on.
             session_embedding: (B, d_emb) session embeddings, used instead of
                 ``session_ids`` (e.g. from ``SessionEncoder``).
@@ -513,14 +513,14 @@ class MEGMamba2(NextTokenModel):
         """
         B, L, C = tokens.shape
         if C != self.n_parcels:
-            raise ValueError(f"tokens have {C} channels, the model {self.n_parcels}")
+            raise ValueError(f"tokens have {C} parcels, the model {self.n_parcels}")
         if session_embedding is None:
             if session_ids is None:
                 raise ValueError("give session_ids or session_embedding")
             session_embedding = self.session_emb(session_ids)
         s = session_embedding.unsqueeze(1)  # (B, 1, d_emb)
 
-        # Private path: one row per session and channel, row = b·C + c
+        # Private path: one row per session and parcel, row = b·C + c
         h = self.token_emb(tokens.transpose(1, 2)) + self.session_to_private(s).unsqueeze(1)
         h = h.reshape(B * C, L, self.d_private)
         for layer in self.private_in:
