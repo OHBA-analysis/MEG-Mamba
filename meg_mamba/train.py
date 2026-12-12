@@ -237,6 +237,15 @@ def main():
         model = MEGMamba2(**size, d_private=args.d_private).to(device)
     else:
         model = MEGMamba(**size).to(device)
+
+    model_config = {"model": args.model, **model.config}
+    if (out / "latest.pt").exists():
+        previous = {"model": "meg-mamba", **json.loads((out / "model_config.json").read_text())}
+        changed = [k for k, v in model_config.items() if previous.get(k) != v]
+        if changed:
+            raise SystemExit(f"{out} is a model with a different {', '.join(changed)}: resume with the "
+                             f"same model arguments.")
+
     step_loss = BatchLoss(model)
     if distributed:
         step_loss = DistributedDataParallel(step_loss, device_ids=[device.index], broadcast_buffers=False)
@@ -246,7 +255,7 @@ def main():
           f"test, {len(spans)} with a validation window | {world_size} GPU(s)")
 
     if main_process:
-        (out / "model_config.json").write_text(json.dumps({"model": args.model, **model.config}, indent=2))
+        (out / "model_config.json").write_text(json.dumps(model_config, indent=2))
         record = {**vars(args), **held_out,
                   "n_parameters": n_params, "world_size": world_size, "mamba_ssm": mamba_ssm.__version__}
         (out / "training_config.json").write_text(json.dumps(record, indent=2))

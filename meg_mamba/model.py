@@ -19,7 +19,8 @@ computes it from the session's own tokens; it is trained after the model
 **MEG-Mamba-2** (``MEGMamba2``) models all the channels of a session together; see the
 class. Its session embeddings work the same way.
 
-``load_model`` and ``load_session_encoder`` load the two from a run directory.
+``load_model`` loads either model from a run directory, and ``load_session_encoder`` its
+session encoder.
 """
 
 import json
@@ -527,10 +528,11 @@ class MEGMamba2(NextTokenModel):
 
         # Coupling path: one row per session
         features = self.private_norm(h).view(B, C, L, self.d_private).transpose(1, 2)
-        g = self.encoder(features.reshape(B, L, C * self.d_private)) + self.session_to_latent(s)
+        # Like the private stream, the latent residual stream stays fp32 under autocast.
+        g = self.encoder(features.reshape(B, L, C * self.d_private)).float() + self.session_to_latent(s)
         for layer in self.latent:
             g = layer(g, inference_params)
-        g = self.latent_norm(g) * (1.0 + self.session_to_gain(s))
+        g = self.latent_norm(g) * (1.0 + self.session_to_gain(s).float())
         r = self.readout(g).view(B, L, C, self.d_private).transpose(1, 2)
 
         u = h + r.reshape(B * C, L, self.d_private)
