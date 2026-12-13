@@ -409,6 +409,11 @@ class MEGMamba2(NextTokenModel):
     latent dimension by session. ``W`` and ``G`` start at zero, so training starts from a
     model with no coupling.
 
+    With ``parcel_emb`` the private path has MEG-Mamba's input, ``h_c = token_emb[x_c] +
+    MLP(parcel_emb[c], s)``, and the session embedding does not enter the coupling path:
+    ``g = sum_c E_c·RMSNorm(h_c)`` and ``r_c = W_c·g``. Training then starts from MEG-Mamba
+    with ``n_private_in + n_private_out`` layers.
+
     The session embedding is as in MEG-Mamba: a learned vector for the sessions the model was
     trained on (``session_emb``), or one given by ``SessionEncoder`` for any other session.
     """
@@ -424,6 +429,7 @@ class MEGMamba2(NextTokenModel):
         n_layers=4,
         n_private_in=1,
         n_private_out=1,
+        parcel_emb=False,
         d_state=64,
         expand=2,
         headdim=64,
@@ -435,7 +441,7 @@ class MEGMamba2(NextTokenModel):
         self.config = dict(
             n_sessions=n_sessions, n_parcels=n_parcels, vocab_size=vocab_size, d_model=d_model,
             d_private=d_private, d_emb=d_emb, n_layers=n_layers, n_private_in=n_private_in,
-            n_private_out=n_private_out, d_state=d_state, expand=expand, headdim=headdim,
+            n_private_out=n_private_out, parcel_emb=parcel_emb, d_state=d_state, expand=expand, headdim=headdim,
             mimo_rank=mimo_rank, is_outproj_norm=is_outproj_norm, loss_start=loss_start)
         for name, width in (("d_model", d_model), ("d_private", d_private)):
             if (expand * width // headdim) % 4:
@@ -446,6 +452,7 @@ class MEGMamba2(NextTokenModel):
         self.d_model = d_model
         self.d_private = d_private
         self.d_emb = d_emb
+        self.parcel_emb = parcel_emb
         self.loss_start = loss_start
 
         def layers(n, width, first):
@@ -458,17 +465,23 @@ class MEGMamba2(NextTokenModel):
         self.session_emb = nn.Embedding(n_sessions, d_emb)
 
         # Private path, up to the read-out
-        self.session_to_private = nn.Linear(d_emb, d_private, bias=False)  # P
+        if parcel_emb:
+            self.channel_emb = nn.Embedding(n_parcels, d_emb)
+            self.emb_mlp = nn.Sequential(nn.Linear(2 * d_emb, d_private), nn.GELU(), nn.Linear(d_private, d_private))
+        else:
+            self.session_to_private = nn.Linear(d_emb, d_private, bias=False)  # P
         self.private_in = layers(n_private_in, d_private, 0)
         self.private_norm = RMSNorm(d_private)
 
         # Coupling path
         self.encoder = nn.Linear(n_parcels * d_private, d_model)  # E_c: d_private columns per parcel
-        self.session_to_latent = nn.Linear(d_emb, d_model, bias=False)  # Q
         self.latent = layers(n_layers, d_model, n_private_in)
         self.latent_norm = RMSNorm(d_model)
-        self.session_to_gain = nn.Linear(d_emb, d_model, bias=False)  # G
-        self.readout = nn.Linear(d_model, n_parcels * d_private)  # W_c: d_private rows per parcel
+        if not parcel_emb:
+            self.session_to_latent = nn.Linear(d_emb, d_model, bias=False)  # Q
+            self.session_to_gain = nn.Linear(d_emb, d_model, bias=False)  # G
+        # W_c: d_private rows per parcel
+        self.readout = nn.Linear(d_model, n_parcels * d_private, bias=not parcel_emb)
 
         # Private path, after the read-out
         self.private_out = layers(n_private_out, d_private, n_private_in + n_layers)
@@ -479,10 +492,10 @@ class MEGMamba2(NextTokenModel):
 
     def _init_weights(self):
         # GPT-2-style residual scaling: every residual-branch exit is scaled by
-        # 1/sqrt(number of residual adds) of its path. Each layer has 2; the private path
-        # has one more, the read-out, which starts at zero.
+        # 1/sqrt(number of residual adds) of its path. Each layer has 2; without
+        # ``parcel_emb`` the read-out, which starts at zero, counts as one more.
         private = [*self.private_in, *self.private_out]
-        private_scale = 1.0 / math.sqrt(2.0 * len(private) + 1.0)
+        private_scale = 1.0 / math.sqrt(2.0 * len(private) + (0.0 if self.parcel_emb else 1.0))
         latent_scale = 1.0 / math.sqrt(2.0 * len(self.latent))
         with torch.no_grad():
             for stack, scale in ((private, private_scale), (self.latent, latent_scale)):
@@ -491,9 +504,14 @@ class MEGMamba2(NextTokenModel):
                     layer.ffn.w_out.weight.mul_(scale)
             nn.init.normal_(self.token_emb.weight, mean=0.0, std=0.02)
             nn.init.normal_(self.session_emb.weight, mean=0.0, std=0.02)
-            for layer in (self.readout, self.session_to_gain):
-                nn.init.zeros_(layer.weight)
-            nn.init.zeros_(self.readout.bias)
+            nn.init.zeros_(self.readout.weight)
+            if self.parcel_emb:
+                nn.init.normal_(self.channel_emb.weight, mean=0.0, std=0.02)
+                for layer in (self.emb_mlp[0], self.emb_mlp[2]):
+                    nn.init.zeros_(layer.bias)
+            else:
+                nn.init.zeros_(self.session_to_gain.weight)
+                nn.init.zeros_(self.readout.bias)
             # Small head init so initial predictions are near-uniform (CE ≈ logV).
             self.head.weight.mul_(private_scale)
             self.head.bias.zero_()
@@ -521,7 +539,12 @@ class MEGMamba2(NextTokenModel):
         s = session_embedding.unsqueeze(1)  # (B, 1, d_emb)
 
         # Private path: one row per session and parcel, row = b·C + c
-        h = self.token_emb(tokens.transpose(1, 2)) + self.session_to_private(s).unsqueeze(1)
+        if self.parcel_emb:
+            pair = torch.cat([self.channel_emb.weight.expand(B, C, -1), s.expand(B, C, -1)], dim=-1)
+            conditioning = self.emb_mlp(pair)  # (B, C, d_private)
+        else:
+            conditioning = self.session_to_private(s)  # (B, 1, d_private)
+        h = self.token_emb(tokens.transpose(1, 2)) + conditioning.unsqueeze(2)
         h = h.reshape(B * C, L, self.d_private)
         for layer in self.private_in:
             h = layer(h, inference_params)
@@ -529,10 +552,14 @@ class MEGMamba2(NextTokenModel):
         # Coupling path: one row per session
         features = self.private_norm(h).view(B, C, L, self.d_private).transpose(1, 2)
         # Like the private stream, the latent residual stream stays fp32 under autocast.
-        g = self.encoder(features.reshape(B, L, C * self.d_private)).float() + self.session_to_latent(s)
+        g = self.encoder(features.reshape(B, L, C * self.d_private)).float()
+        if not self.parcel_emb:
+            g = g + self.session_to_latent(s)
         for layer in self.latent:
             g = layer(g, inference_params)
-        g = self.latent_norm(g) * (1.0 + self.session_to_gain(s).float())
+        g = self.latent_norm(g)
+        if not self.parcel_emb:
+            g = g * (1.0 + self.session_to_gain(s).float())
         r = self.readout(g).view(B, L, C, self.d_private).transpose(1, 2)
 
         u = h + r.reshape(B * C, L, self.d_private)

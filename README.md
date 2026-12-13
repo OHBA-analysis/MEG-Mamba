@@ -86,7 +86,7 @@ Private out  u_c = h_c + r_c
 Head         logits = Linear( RMSNorm(u_c) )                    → (B, L, C, V)
 ```
 
-There is no parcel embedding: only the encoder and read-out weights (`E_c`, `W_c`, one matrix per parcel) tell the parcels apart. `W` and `G` start at zero, so training starts from a model with no coupling. Each time step samples one token per parcel, independently given the past of all the parcels.
+There is no parcel embedding: only the encoder and read-out weights (`E_c`, `W_c`, one matrix per parcel) tell the parcels apart. `W` and `G` start at zero, so training starts from a model with no coupling. With `--parcel-emb` the private path has MEG-Mamba's input instead (`h_c = token_emb[x_c] + MLP(parcel_emb[c], s)`) and the session embedding does not enter the coupling path (`g = Σ_c E_c·RMSNorm(h_c)`, `r_c = W_c·g`), so training starts from MEG-Mamba; `--private-layers` sets `n_private_in` and `n_private_out`. Each time step samples one token per parcel, independently given the past of all the parcels.
 
 | Setting | Value |
 |---|---|

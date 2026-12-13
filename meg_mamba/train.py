@@ -152,6 +152,11 @@ def parse_args():
                    help="width; for meg-mamba-2 of the latent stack (default: 256; meg-mamba-2: 1024)")
     p.add_argument("--d-private", type=int, default=None,
                    help="meg-mamba-2: width of the private path (default: 256)")
+    p.add_argument("--private-layers", type=int, default=1,
+                   help="meg-mamba-2: layers of the private path before the read-out, and after it")
+    p.add_argument("--parcel-emb", action="store_true",
+                   help="meg-mamba-2: MEG-Mamba's input in the private path (parcel and session embeddings "
+                        "joined by an MLP), and no session embedding in the coupling path")
     p.add_argument("--d-emb", type=int, default=None,
                    help="length of the session embedding, and of meg-mamba's parcel embedding "
                         "(default: 32; meg-mamba-2: 64)")
@@ -239,13 +244,14 @@ def main():
     size = dict(n_sessions=len(trained), n_parcels=tokens[0].shape[1], vocab_size=N_TOKENS,
                 d_model=args.d_model, d_emb=args.d_emb, n_layers=args.n_layers)
     if args.model == "meg-mamba-2":
-        model = MEGMamba2(**size, d_private=args.d_private).to(device)
+        model = MEGMamba2(**size, d_private=args.d_private, n_private_in=args.private_layers,
+                          n_private_out=args.private_layers, parcel_emb=args.parcel_emb).to(device)
     else:
         model = MEGMamba(**size).to(device)
 
     model_config = {"model": args.model, **model.config}
     if (out / "latest.pt").exists():
-        previous = {"model": "meg-mamba", **json.loads((out / "model_config.json").read_text())}
+        previous = {"model": "meg-mamba", "parcel_emb": False, **json.loads((out / "model_config.json").read_text())}
         changed = [k for k, v in model_config.items() if previous.get(k) != v]
         if changed:
             raise SystemExit(f"{out} is a model with a different {', '.join(changed)}: resume with the "
