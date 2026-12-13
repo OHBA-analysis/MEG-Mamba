@@ -326,7 +326,7 @@ class MEGMamba(NextTokenModel):
         Args:
             tokens: (N, L) int tokens in [0, vocab_size) — N parcel-sequences.
             channel_ids: (N,) int parcel index of each sequence.
-            session_ids: (N,) int session index of each sequence, for a session the
+            session_ids: (N,) int row of ``session_emb`` for each sequence, for a session the
                 model was trained on.
             session_embedding: (N, d_emb) session embedding of each sequence, used
                 instead of ``session_ids`` (e.g. from ``SessionEncoder``).
@@ -502,7 +502,7 @@ class MEGMamba2(NextTokenModel):
         """
         Args:
             tokens: (B, L, C) int tokens in [0, vocab_size), all the parcels of B sessions.
-            session_ids: (B,) int session index, for sessions the model was trained on.
+            session_ids: (B,) int rows of ``session_emb``, for sessions the model was trained on.
             session_embedding: (B, d_emb) session embeddings, used instead of
                 ``session_ids`` (e.g. from ``SessionEncoder``).
             inference_params: optional mamba_ssm InferenceParams for O(1)-per-step

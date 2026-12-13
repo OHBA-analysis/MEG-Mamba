@@ -12,7 +12,7 @@ one window, and those windows are the validation set. Without ``--split`` a rand
 is drawn from ``--seed``.
 
 Writes to ``--out``: ``model_config.json``, ``training_config.json`` (the arguments, the
-session names in index order and the split), ``metrics.json`` (one row per epoch),
+sorted names of all the sessions and the split), ``metrics.json`` (one row per epoch),
 ``latest.pt`` and ``snapshot_e<N>.pt``. Rerun the same command to resume.
 
 Example (the defaults are the released recipe):
@@ -220,7 +220,6 @@ def main():
                              f"the same data and split.")
     trained = [name for name in names if name not in set(split["test"])]
     tokens = load_tokens(args.data, trained)
-    session_ids = [index[name] for name in trained]
     spans = {}
     for i, name in enumerate(trained):
         if name in set(split["validation"]):
@@ -233,11 +232,11 @@ def main():
         raise SystemExit(f"no validation session has {args.window_len} tokens.")
 
     train_loader, val_loader = create_dataloaders(
-        tokens, session_ids, spans, args.batch_size, args.seq_len,
+        tokens, spans, args.batch_size, args.seq_len,
         rank=rank, world_size=world_size, seed=args.seed, joint=args.model == "meg-mamba-2")
 
     # Model
-    size = dict(n_sessions=len(names), n_parcels=tokens[0].shape[1], vocab_size=N_TOKENS,
+    size = dict(n_sessions=len(trained), n_parcels=tokens[0].shape[1], vocab_size=N_TOKENS,
                 d_model=args.d_model, d_emb=args.d_emb, n_layers=args.n_layers)
     if args.model == "meg-mamba-2":
         model = MEGMamba2(**size, d_private=args.d_private).to(device)

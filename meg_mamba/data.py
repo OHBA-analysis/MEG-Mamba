@@ -13,11 +13,14 @@ The split names two groups of sessions:
 
 Every other session is trained on in full.
 
+The model has one learned session embedding per session it is trained on, so none for the
+test sessions (``session_rows``).
+
 Each training example is **one parcel's** token window: ``input_seq`` / ``target_seq``
 of shape ``(seq_len,)`` int64 (next-token targets are the input shifted by one), the
-integer ``channel_id`` and the integer ``session_id``. With ``joint`` (MEG-Mamba-2) it is
-the window of **all the parcels**: ``input_seq`` / ``target_seq`` of shape
-``(seq_len, n_parcels)`` and the ``session_id``.
+integer ``channel_id`` and the integer ``session_id`` (``session_rows``). With ``joint``
+(MEG-Mamba-2) it is the window of **all the parcels**: ``input_seq`` / ``target_seq`` of
+shape ``(seq_len, n_parcels)`` and the ``session_id``.
 """
 
 import json
@@ -80,10 +83,26 @@ def load_split(path, names):
     return split
 
 
+def session_rows(config, n_rows):
+    """``{session name: row}`` of a run's learned session embeddings (``session_emb``).
+
+    ``config``: the run's ``training_config.json``; ``n_rows``: the rows of ``session_emb``.
+    The rows are the sessions trained on, in the order of their sorted names. Test sessions
+    have no row, except in runs whose ``session_emb`` has a row for every session."""
+    names = config["sessions"]
+    if n_rows != len(names):
+        test = set(config["test"])
+        names = [name for name in names if name not in test]
+        if n_rows != len(names):
+            raise SystemExit(f"the model has {n_rows} session embeddings, but was trained on "
+                             f"{len(names)} sessions.")
+    return {name: row for row, name in enumerate(names)}
+
+
 def rollout_window(n_samples, length, index):
-    """``(start, stop)`` of the ``length``-token window of session ``index`` that is
-    held out of training and rolled out, or None if the session is shorter than
-    ``length``."""
+    """``(start, stop)`` of the ``length``-token window of session ``index`` (its position
+    in the sorted names of all the sessions) that is held out of training and rolled out,
+    or None if the session is shorter than ``length``."""
     if n_samples < length:
         return None
     start = int(np.random.RandomState(index).randint(0, n_samples - length + 1))
@@ -112,13 +131,12 @@ class TokenDataset(Dataset):
     ``window, parcel = divmod(i, n_parcels)``. With ``joint``, example ``i`` is window ``i``.
     """
 
-    def __init__(self, tokens, session_ids, seq_len, only=None, exclude=None, joint=False):
-        """``tokens``: list of (n_samples, n_parcels) arrays; ``session_ids``: the
-        session index of each. ``only`` / ``exclude``: optional ``{position in the
-        list: (start, stop)}``. A listed session's windows are taken from inside its
+    def __init__(self, tokens, seq_len, only=None, exclude=None, joint=False):
+        """``tokens``: list of (n_samples, n_parcels) arrays, one per session; a session's
+        ``session_id`` is its position in the list. ``only`` / ``exclude``: optional
+        ``{session_id: (start, stop)}``. A listed session's windows are taken from inside its
         span only (starting at ``start``), or are dropped if they touch its span."""
         self.tokens = tokens
-        self.session_ids = session_ids
         self.seq_len = seq_len
         self.joint = joint
         self.n_parcels = tokens[0].shape[1]
@@ -142,7 +160,7 @@ class TokenDataset(Dataset):
         if self.joint:
             i, start = self.windows[idx]
             seq = torch.from_numpy(np.asarray(self.tokens[i][start:start + self.seq_len + 1], dtype=np.int64))
-            return {"input_seq": seq[:-1], "target_seq": seq[1:], "session_id": self.session_ids[i]}
+            return {"input_seq": seq[:-1], "target_seq": seq[1:], "session_id": i}
         window_idx, channel = divmod(idx, self.n_parcels)
         i, start = self.windows[window_idx]
         seq = self.tokens[i][start:start + self.seq_len + 1, channel]
@@ -151,15 +169,15 @@ class TokenDataset(Dataset):
             "input_seq": seq[:-1],
             "target_seq": seq[1:],
             "channel_id": channel,
-            "session_id": self.session_ids[i],
+            "session_id": i,
         }
 
 
-def create_dataloaders(tokens, session_ids, spans, batch_size, seq_len, rank=0, world_size=1, seed=0,
+def create_dataloaders(tokens, spans, batch_size, seq_len, rank=0, world_size=1, seed=0,
                        joint=False):
     """Train and validation DataLoaders.
 
-    ``tokens`` / ``session_ids``: the sessions that are trained on. ``spans``:
+    ``tokens``: the sessions that are trained on, in ``session_rows`` order. ``spans``:
     ``{position in the list: (start, stop)}``, the validation window of each
     validation session: left out of training, and the validation set.
 
@@ -172,8 +190,8 @@ def create_dataloaders(tokens, session_ids, spans, batch_size, seq_len, rank=0, 
 
     Returns ``(train_loader, val_loader)``.
     """
-    train_ds = TokenDataset(tokens, session_ids, seq_len, exclude=spans, joint=joint)
-    val_ds = TokenDataset(tokens, session_ids, seq_len,
+    train_ds = TokenDataset(tokens, seq_len, exclude=spans, joint=joint)
+    val_ds = TokenDataset(tokens, seq_len,
                           only={i: spans.get(i, (0, 0)) for i in range(len(tokens))}, joint=joint)
     print(f"Train: {len(tokens)} sessions, minus the validation window of {len(spans)} | Val: those "
           f"windows | {len(train_ds)} train / {len(val_ds)} val {'windows' if joint else 'parcel-sequences'} "

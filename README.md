@@ -51,7 +51,7 @@ Head       logits = Linear( RMSNorm(h) )               → (N, L, V)
 
 The session embedding is one vector of 32 numbers (`d_emb`) per session.
 
-- **Sessions in the training data:** the vector is learned with the model (`session_emb`, one row per session).
+- **Sessions in the training data:** the vector is learned with the model (`session_emb`, one row per session trained on; test sessions have no row).
 - **Any other session:** a small convolutional **session encoder** computes the vector from the session's own data, reading all its parcels. It is trained after the model, to reproduce the learned vectors of the training sessions; the model is not changed.
 
 ```
@@ -94,7 +94,7 @@ There is no parcel embedding: only the encoder and read-out weights (`E_c`, `W_c
 | d_private / d_model | 256 / 1024 |
 | n_private_in / n_layers / n_private_out | 1 / 4 / 1 |
 | d_emb (session embedding) | 64 |
-| parameters | 75.4 M with 6,546 sessions |
+| parameters | 75.4 M with 6,196 sessions trained on |
 | batch_size | 32 windows of all the parcels |
 
 Everything else (context, optimizer, learning rate schedule, session encoder) is as for MEG-Mamba. `distill` and `generate` take a MEG-Mamba-2 run in the same way.
@@ -206,12 +206,20 @@ torchrun --standalone --nproc_per_node=2 -m meg_mamba.train -- --data tokens/ --
 A run directory holds the model (`model_config.json`, `latest.pt` and one `snapshot_e<N>.pt` per epoch), its session encoder (`session_encoder_config.json`, `session_encoder.pt`), `training_config.json` (the arguments, the session names and the split) and the metrics. To use them:
 
 ```python
+import json
+
+import torch
+
+from meg_mamba.data import session_rows
 from meg_mamba.model import load_model, load_session_encoder
 
 model = load_model("runs/meg-mamba/latest.pt", device="cuda")
 encoder = load_session_encoder("runs/meg-mamba", device="cuda")
 
-# A session from the training data: its index in the sorted session names
+# A session from the training data: its row of learned session embeddings
+config = json.load(open("runs/meg-mamba/training_config.json"))
+row = session_rows(config, model.session_emb.num_embeddings)["sub-03"]
+session_ids = torch.full((len(tokens),), row, device="cuda")
 logits = model(tokens, channel_ids, session_ids)
 
 # Any other session: reference (1, n_parcels, 15000) tokens of the session

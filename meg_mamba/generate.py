@@ -28,7 +28,7 @@ import numpy as np
 import torch
 from mamba_ssm.utils.generation import InferenceParams
 
-from .data import free_stretches, read_tokens, rollout_window
+from .data import free_stretches, read_tokens, rollout_window, session_rows
 from .model import MEGMamba2, load_model, load_session_encoder
 
 
@@ -74,7 +74,7 @@ def generate(model, context, channel_ids, n_generate, session_ids=None, session_
         context:     (M, n_ctx) int tokens — M independent parcel-sequences.
         channel_ids: (M,) int parcel index for each row.
         n_generate:  number of new tokens to generate per row.
-        session_ids: (M,) int session index of each row, for sessions the model was
+        session_ids: (M,) int row of ``session_emb`` for each row, for sessions the model was
             trained on.
         session_embedding: (M, d_emb) session embedding of each row, used instead of
             ``session_ids`` (``encode_session``).
@@ -119,7 +119,7 @@ def generate_joint(model, context, n_generate, session_ids=None, session_embeddi
     Args:
         context:     (B, n_ctx, C) int tokens of all the parcels of B sessions.
         n_generate:  number of new time steps.
-        session_ids: (B,) int session indices, for sessions the model was trained on.
+        session_ids: (B,) int rows of ``session_emb``, for sessions the model was trained on.
         session_embedding: (B, d_emb) session embeddings, used instead of ``session_ids``
             (``encode_session``).
         seed:        seed of the sampling.
@@ -202,6 +202,8 @@ def main():
             raise SystemExit(f"the session encoder was trained for {encoder_config['checkpoint']}, "
                              f"not {args.checkpoint}.")
         encoder = load_session_encoder(run, device)
+    else:
+        rows = session_rows(config, model.session_emb.num_embeddings)
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -236,7 +238,7 @@ def main():
 
         B = len(done)
         context = torch.from_numpy(np.stack(contexts))  # (B, n_ctx, C)
-        session_ids = torch.tensor([index[name] for name in done])
+        session_ids = None if use_encoder else torch.tensor([rows[name] for name in done])
         embedding = torch.stack(embeddings) if use_encoder else None
         seed = args.seed + chunk_idx
         if isinstance(model, MEGMamba2):
@@ -247,7 +249,7 @@ def main():
                 context.transpose(1, 2).reshape(B * C, args.n_context),
                 torch.arange(C).repeat(B),
                 n_generate,
-                session_ids=session_ids.repeat_interleave(C),
+                session_ids=None if use_encoder else session_ids.repeat_interleave(C),
                 session_embedding=embedding.repeat_interleave(C, 0) if use_encoder else None,
                 seed=seed,
             ).view(B, C, window_len).transpose(1, 2)

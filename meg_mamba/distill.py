@@ -27,7 +27,7 @@ import mamba_ssm
 import numpy as np
 import torch
 
-from .data import free_stretches, load_tokens, read_tokens, rollout_window
+from .data import free_stretches, load_tokens, read_tokens, rollout_window, session_rows
 from .generate import encode_session, reference_pieces
 from .model import SessionEncoder, load_model
 from .train import BETAS, GRAD_CLIP, WEIGHT_DECAY, get_lr
@@ -38,7 +38,7 @@ VAL_EVERY = 500
 def training_batch(tokens, session_ids, n_sessions, n_parcels, ref_len, rng):
     """A reference stretch of ``n_sessions`` random sessions, each at a random position
     and with ``n_parcels`` random parcels: tokens (S, P, R), channel_ids (S, P) and the
-    session indices (S,)."""
+    rows of the sessions' learned embeddings (S,)."""
     picked = rng.choice(len(tokens), n_sessions, replace=False)
     refs, channels = [], []
     for i in picked:
@@ -87,13 +87,14 @@ def main():
 
     model = load_model(run / args.checkpoint, device)
     table = model.session_emb.weight.detach().float()  # (n_sessions, d_emb)
+    rows = session_rows(config, len(table))
     encoder = SessionEncoder(n_parcels=model.n_parcels, vocab_size=model.vocab_size, d_emb=model.d_emb)
 
     # Sessions the model trained on: its validation sessions validate, the rest train.
     held_out = set(config["test"]) | set(config["validation"])
     names = [name for name in config["sessions"] if name not in held_out]
     tokens = load_tokens(data_dir, names)
-    train = [(t, index[name]) for name, t in zip(names, tokens) if len(t) >= args.ref_len]
+    train = [(t, rows[name]) for name, t in zip(names, tokens) if len(t) >= args.ref_len]
     if len(train) < len(names):
         print(f"  dropped {len(names) - len(train)} of {len(names)} sessions: shorter than {args.ref_len} tokens")
     tokens, session_ids = [t for t, _ in train], [s for _, s in train]
@@ -103,7 +104,7 @@ def main():
         window = rollout_window(len(t), config["window_len"], index[name])
         if window is not None and free_stretches(len(t), encoder.receptive_field, [window]):
             references.append((t, reference_pieces(len(t), window, args.ref_len, encoder.receptive_field)))
-            val_ids.append(index[name])
+            val_ids.append(rows[name])
     if not train or not references:
         raise SystemExit("no training or no validation session is long enough for a reference stretch.")
     n_sessions, n_parcels = min(args.sessions, len(train)), min(args.parcels, model.n_parcels)
