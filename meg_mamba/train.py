@@ -156,7 +156,7 @@ def parse_args():
                    help="meg-mamba-2: layers of the private path before the read-out, and after it")
     p.add_argument("--parcel-emb", action="store_true",
                    help="meg-mamba-2: MEG-Mamba's input in the private path (parcel and session embeddings "
-                        "joined by an MLP), and no session embedding in the coupling path")
+                        "joined by an MLP)")
     p.add_argument("--d-emb", type=int, default=None,
                    help="length of the session embedding, and of meg-mamba's parcel embedding "
                         "(default: 32; meg-mamba-2: 64)")
