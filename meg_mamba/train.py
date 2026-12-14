@@ -187,8 +187,9 @@ def parse_args():
     p.add_argument("--decay-weights-only", action="store_true",
                    help="apply the weight decay to weight matrices only, not to embeddings, biases or norm gains")
     p.add_argument("--warmup-steps", type=int, default=2000)
-    p.add_argument("--epochs", type=int, default=3,
-                   help="passes over the data; the learning rate decays to zero over the last one")
+    p.add_argument("--epochs", type=int, default=3, help="passes over the data")
+    p.add_argument("--decay-epochs", type=int, default=1,
+                   help="the learning rate follows its cosine over this many of the last passes")
     p.add_argument("--seed", type=int, default=42,
                    help="seed for the weight init and the data order. The Mamba-3 GPU kernels are "
                         "not bitwise deterministic, so runs repeat closely but not exactly.")
@@ -295,6 +296,7 @@ def main():
                                   lr=args.lr, betas=BETAS)
     steps_per_epoch = len(train_loader)
     total_steps = args.epochs * steps_per_epoch
+    decay_steps = min(args.decay_epochs, args.epochs) * steps_per_epoch
 
     # Resume
     start_epoch, start_it, global_step = 0, 0, 0
@@ -317,7 +319,7 @@ def main():
 
     print(f"{steps_per_epoch} steps/epoch, {args.warmup_steps} warmup steps, LR {args.lr} (warmup → "
           f"constant, then cosine to {args.min_lr:g} from step "
-          f"{max(args.warmup_steps, total_steps - steps_per_epoch)} to {total_steps})")
+          f"{max(args.warmup_steps, total_steps - decay_steps)} to {total_steps})")
 
     model.train()
     for epoch in range(start_epoch + 1, args.epochs + 1):  # epochs are 1-indexed
@@ -332,7 +334,7 @@ def main():
         # A resumed epoch has the same data order: skip the steps already taken
         for it, batch in enumerate(itertools.islice(train_loader, start_it, None), start_it):
             lr = get_lr((epoch - 1) * steps_per_epoch + it, args.warmup_steps, args.lr, total_steps,
-                        steps_per_epoch, args.min_lr)
+                        decay_steps, args.min_lr)
             for g in optimizer.param_groups:
                 g["lr"] = lr
 
