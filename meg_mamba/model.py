@@ -394,7 +394,7 @@ class MEGMamba2(NextTokenModel):
     ::
 
         tokens (B, L, C)  +  session embedding s (B, d_emb)
-          private in    h_c = token_emb[x_c] + P·s                             (B·C, L, d_private)
+          private in    h_c = token_emb[x_c] + MLP(parcel_emb[c], s)           (B·C, L, d_private)
                         [ Mamba-3 + FFN ] * n_private_in
           encoder       g = sum_c E_c·RMSNorm(h_c) + Q·s                       (B, L, d_model)
           latent        [ Mamba-3 + FFN ] * n_layers, RMSNorm
@@ -403,15 +403,11 @@ class MEGMamba2(NextTokenModel):
                         [ Mamba-3 + FFN ] * n_private_out
                         RMSNorm → Linear head                                  (B, L, C, V) logits
 
-    There is no parcel embedding: only ``E_c`` and ``W_c`` (one matrix per parcel each, the
-    weights of ``encoder`` and ``readout``) tell the parcels apart. ``Q·s`` read out through
-    ``W_c`` is an offset for each session and parcel, and the gain ``1 + G·s`` scales each
-    latent dimension by session. ``W`` and ``G`` start at zero, so training starts from a
-    model with no coupling.
-
-    With ``parcel_emb`` the private path has MEG-Mamba's input instead, ``h_c = token_emb[x_c]
-    + MLP(parcel_emb[c], s)``, so training starts from MEG-Mamba with ``n_private_in +
-    n_private_out`` layers.
+    The private path has MEG-Mamba's input: the parcel and session embeddings joined by an
+    MLP. ``E_c`` and ``W_c`` are one matrix per parcel each (the weights of ``encoder`` and
+    ``readout``). ``Q·s`` is a session offset on the latent, and the gain ``1 + G·s`` scales
+    each latent dimension by session. ``W`` and ``G`` start at zero, so training starts from
+    a model with no coupling: MEG-Mamba with ``n_private_in + n_private_out`` layers.
 
     The session embedding is as in MEG-Mamba: a learned vector for the sessions the model was
     trained on (``session_emb``), or one given by ``SessionEncoder`` for any other session.
@@ -420,15 +416,14 @@ class MEGMamba2(NextTokenModel):
     def __init__(
         self,
         n_sessions,
-        n_parcels=54,
+        n_parcels=52,
         vocab_size=256,
-        d_model=1024,
-        d_private=256,
-        d_emb=64,
+        d_model=512,
+        d_private=128,
+        d_emb=32,
         n_layers=4,
         n_private_in=1,
         n_private_out=1,
-        parcel_emb=False,
         d_state=64,
         expand=2,
         headdim=64,
@@ -440,7 +435,7 @@ class MEGMamba2(NextTokenModel):
         self.config = dict(
             n_sessions=n_sessions, n_parcels=n_parcels, vocab_size=vocab_size, d_model=d_model,
             d_private=d_private, d_emb=d_emb, n_layers=n_layers, n_private_in=n_private_in,
-            n_private_out=n_private_out, parcel_emb=parcel_emb, d_state=d_state, expand=expand, headdim=headdim,
+            n_private_out=n_private_out, d_state=d_state, expand=expand, headdim=headdim,
             mimo_rank=mimo_rank, is_outproj_norm=is_outproj_norm, loss_start=loss_start)
         for name, width in (("d_model", d_model), ("d_private", d_private)):
             if (expand * width // headdim) % 4:
@@ -451,7 +446,6 @@ class MEGMamba2(NextTokenModel):
         self.d_model = d_model
         self.d_private = d_private
         self.d_emb = d_emb
-        self.parcel_emb = parcel_emb
         self.loss_start = loss_start
 
         def layers(n, width, first):
@@ -464,11 +458,8 @@ class MEGMamba2(NextTokenModel):
         self.session_emb = nn.Embedding(n_sessions, d_emb)
 
         # Private path, up to the read-out
-        if parcel_emb:
-            self.channel_emb = nn.Embedding(n_parcels, d_emb)
-            self.emb_mlp = nn.Sequential(nn.Linear(2 * d_emb, d_private), nn.GELU(), nn.Linear(d_private, d_private))
-        else:
-            self.session_to_private = nn.Linear(d_emb, d_private, bias=False)  # P
+        self.channel_emb = nn.Embedding(n_parcels, d_emb)
+        self.emb_mlp = nn.Sequential(nn.Linear(2 * d_emb, d_private), nn.GELU(), nn.Linear(d_private, d_private))
         self.private_in = layers(n_private_in, d_private, 0)
         self.private_norm = RMSNorm(d_private)
 
@@ -499,15 +490,12 @@ class MEGMamba2(NextTokenModel):
                 for layer in stack:
                     layer.mamba.out_proj.weight.mul_(scale)
                     layer.ffn.w_out.weight.mul_(scale)
-            nn.init.normal_(self.token_emb.weight, mean=0.0, std=0.02)
-            nn.init.normal_(self.session_emb.weight, mean=0.0, std=0.02)
+            for table in (self.token_emb, self.channel_emb, self.session_emb):
+                nn.init.normal_(table.weight, mean=0.0, std=0.02)
             for layer in (self.readout, self.session_to_gain):
                 nn.init.zeros_(layer.weight)
-            nn.init.zeros_(self.readout.bias)
-            if self.parcel_emb:
-                nn.init.normal_(self.channel_emb.weight, mean=0.0, std=0.02)
-                for layer in (self.emb_mlp[0], self.emb_mlp[2]):
-                    nn.init.zeros_(layer.bias)
+            for layer in (self.readout, self.emb_mlp[0], self.emb_mlp[2]):
+                nn.init.zeros_(layer.bias)
             # Small head init so initial predictions are near-uniform (CE ≈ logV).
             self.head.weight.mul_(private_scale)
             self.head.bias.zero_()
@@ -535,11 +523,8 @@ class MEGMamba2(NextTokenModel):
         s = session_embedding.unsqueeze(1)  # (B, 1, d_emb)
 
         # Private path: one row per session and parcel, row = b·C + c
-        if self.parcel_emb:
-            pair = torch.cat([self.channel_emb.weight.expand(B, C, -1), s.expand(B, C, -1)], dim=-1)
-            conditioning = self.emb_mlp(pair)  # (B, C, d_private)
-        else:
-            conditioning = self.session_to_private(s)  # (B, 1, d_private)
+        pair = torch.cat([self.channel_emb.weight.expand(B, C, -1), s.expand(B, C, -1)], dim=-1)
+        conditioning = self.emb_mlp(pair)  # (B, C, d_private)
         h = self.token_emb(tokens.transpose(1, 2)) + conditioning.unsqueeze(2)
         h = h.reshape(B * C, L, self.d_private)
         for layer in self.private_in:

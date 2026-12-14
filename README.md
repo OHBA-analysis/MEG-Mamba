@@ -76,7 +76,7 @@ Two paths add up. The **private path** models each parcel from its own past, lik
 ```
 Inputs       tokens (B, L, C)    session embedding s (B, d_emb)
 
-Private in   h_c = token_emb[x_c] + P·s                         → (B·C, L, d_private)
+Private in   h_c = token_emb[x_c] + MLP(parcel_emb[c], s)       → (B·C, L, d_private)
              × n_private_in   [ Mamba-3 + FFN ]
 Encoder      g = Σ_c E_c·RMSNorm(h_c) + Q·s                     → (B, L, d_model)
 Latent       × n_layers       [ Mamba-3 + FFN ], RMSNorm
@@ -86,15 +86,15 @@ Private out  u_c = h_c + r_c
 Head         logits = Linear( RMSNorm(u_c) )                    → (B, L, C, V)
 ```
 
-There is no parcel embedding: only the encoder and read-out weights (`E_c`, `W_c`, one matrix per parcel) tell the parcels apart. `W` and `G` start at zero, so training starts from a model with no coupling. With `--parcel-emb` the private path has MEG-Mamba's input instead (`h_c = token_emb[x_c] + MLP(parcel_emb[c], s)`), so training starts from MEG-Mamba; `--private-layers` sets `n_private_in` and `n_private_out`. Each time step samples one token per parcel, independently given the past of all the parcels.
+The private path has MEG-Mamba's input: the parcel and session embeddings joined by an MLP. The encoder and read-out have one matrix per parcel (`E_c`, `W_c`). `W` and `G` start at zero, so training starts from a model with no coupling: MEG-Mamba with two layers. Each time step samples one token per parcel, independently given the past of all the parcels.
 
 | Setting | Value |
 |---|---|
-| n_parcels / vocab | 54 (DK54) / 256 |
-| d_private / d_model | 256 / 1024 |
+| n_parcels / vocab | 52 / 256 |
+| d_private / d_model | 128 / 512 |
 | n_private_in / n_layers / n_private_out | 1 / 4 / 1 |
-| d_emb (session embedding) | 64 |
-| parameters | 75.4 M with 6,196 sessions trained on |
+| d_emb (parcel and session embeddings) | 32 |
+| parameters | 19.2 M with 559 sessions trained on |
 | batch_size | 32 windows of all the parcels |
 
 Everything else (context, optimizer, learning rate schedule, session encoder) is as for MEG-Mamba. `distill` and `generate` take a MEG-Mamba-2 run in the same way.
