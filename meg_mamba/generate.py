@@ -67,7 +67,8 @@ def encode_session(encoder, tokens, pieces):
 
 
 @torch.no_grad()
-def generate(model, context, channel_ids, n_generate, session_ids=None, session_embedding=None, seed=0):
+def generate(model, context, channel_ids, n_generate, session_ids=None, session_embedding=None, seed=0,
+             temperature=1.0):
     """Per-parcel autoregressive rollout with O(1)-per-step state caching.
 
     Args:
@@ -79,6 +80,7 @@ def generate(model, context, channel_ids, n_generate, session_ids=None, session_
         session_embedding: (M, d_emb) session embedding of each row, used instead of
             ``session_ids`` (``encode_session``).
         seed:        seed of the sampling.
+        temperature: the logits are divided by it before sampling.
 
     Returns:
         (M, n_ctx + n_generate) int tokens (context followed by generations).
@@ -95,7 +97,7 @@ def generate(model, context, channel_ids, n_generate, session_ids=None, session_
     rng = torch.Generator(device=device).manual_seed(seed)
 
     def sample(logits):  # (M, V) → (M,)
-        return torch.multinomial(logits.softmax(dim=-1), 1, generator=rng).squeeze(-1)
+        return torch.multinomial((logits / temperature).softmax(dim=-1), 1, generator=rng).squeeze(-1)
 
     # The whole context in one pass, which leaves each row's conv/SSM state in the
     # cache; then one token at a time.
@@ -112,7 +114,7 @@ def generate(model, context, channel_ids, n_generate, session_ids=None, session_
 
 
 @torch.no_grad()
-def generate_joint(model, context, n_generate, session_ids=None, session_embedding=None, seed=0):
+def generate_joint(model, context, n_generate, session_ids=None, session_embedding=None, seed=0, temperature=1.0):
     """Rollout of MEG-Mamba-2 with O(1)-per-step state caching: at each step one token per
     parcel is sampled, and all of them are the input of the next step.
 
@@ -123,6 +125,7 @@ def generate_joint(model, context, n_generate, session_ids=None, session_embeddi
         session_embedding: (B, d_emb) session embeddings, used instead of ``session_ids``
             (``encode_session``).
         seed:        seed of the sampling.
+        temperature: the logits are divided by it before sampling.
 
     Returns:
         (B, n_ctx + n_generate, C) int tokens (context followed by generations).
@@ -138,7 +141,7 @@ def generate_joint(model, context, n_generate, session_ids=None, session_embeddi
     rng = torch.Generator(device=device).manual_seed(seed)
 
     def sample(logits):  # (B, C, V) → (B, 1, C)
-        return torch.multinomial(logits.flatten(0, 1).softmax(dim=-1), 1, generator=rng).view(B, 1, C)
+        return torch.multinomial((logits.flatten(0, 1) / temperature).softmax(dim=-1), 1, generator=rng).view(B, 1, C)
 
     # The batch size of the cache differs between the private and the latent layers; each
     # layer allocates its own.
@@ -176,6 +179,8 @@ def main():
                         "has its own sampling seed, so jobs that each run some chunks give the "
                         "same files as one job running all of them.")
     p.add_argument("--seed", type=int, default=0, help="seed of the sampling")
+    p.add_argument("--temperature", type=float, default=1.0,
+                   help="the logits are divided by this before sampling")
     args = p.parse_args()
     use_encoder = args.test or args.encoder
 
@@ -242,7 +247,7 @@ def main():
         embedding = torch.stack(embeddings) if use_encoder else None
         seed = args.seed + chunk_idx
         if isinstance(model, MEGMamba2):
-            gen = generate_joint(model, context, n_generate, session_ids, embedding, seed)
+            gen = generate_joint(model, context, n_generate, session_ids, embedding, seed, args.temperature)
         else:
             gen = generate(
                 model,
@@ -251,7 +256,7 @@ def main():
                 n_generate,
                 session_ids=None if use_encoder else session_ids.repeat_interleave(C),
                 session_embedding=embedding.repeat_interleave(C, 0) if use_encoder else None,
-                seed=seed,
+                seed=seed, temperature=args.temperature,
             ).view(B, C, window_len).transpose(1, 2)
         gen = gen.cpu().numpy()  # (B, window_len, C)
 
