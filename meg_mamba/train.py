@@ -166,6 +166,7 @@ def parse_args():
                    help="the global batch, split evenly between the GPUs: parcel-sequences per step "
                         "(default: 512), or for meg-mamba-2 windows of all the parcels (default: 32)")
     p.add_argument("--lr", type=float, default=1e-4)
+    p.add_argument("--weight-decay", type=float, default=WEIGHT_DECAY)
     p.add_argument("--warmup-steps", type=int, default=2000)
     p.add_argument("--epochs", type=int, default=3,
                    help="passes over the data; the learning rate decays to zero over the last one")
@@ -271,7 +272,7 @@ def main():
                   "n_parameters": n_params, "world_size": world_size, "mamba_ssm": mamba_ssm.__version__}
         (out / "training_config.json").write_text(json.dumps(record, indent=2))
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=WEIGHT_DECAY, betas=BETAS)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay, betas=BETAS)
     steps_per_epoch = len(train_loader)
     total_steps = args.epochs * steps_per_epoch
 
