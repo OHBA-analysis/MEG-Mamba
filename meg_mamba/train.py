@@ -55,9 +55,9 @@ DEFAULTS = {
 }
 
 
-def get_lr(step, warmup_steps, max_lr, total_steps, decay_steps):
+def get_lr(step, warmup_steps, max_lr, total_steps, decay_steps, min_lr=0.0):
     """Learning rate at ``step``: linear warmup over ``warmup_steps`` to ``max_lr``,
-    constant until ``total_steps - decay_steps``, then a cosine to zero at
+    constant until ``total_steps - decay_steps``, then a cosine to ``min_lr`` at
     ``total_steps``."""
     if step < warmup_steps:
         return max_lr * (step + 1) / max(1, warmup_steps)
@@ -65,7 +65,23 @@ def get_lr(step, warmup_steps, max_lr, total_steps, decay_steps):
     if step < start:
         return max_lr
     progress = min(1.0, (step - start) / max(1, total_steps - start))
-    return 0.5 * max_lr * (1 + math.cos(math.pi * progress))
+    return min_lr + 0.5 * (max_lr - min_lr) * (1 + math.cos(math.pi * progress))
+
+
+def parameter_groups(model, weight_decay, weights_only):
+    """AdamW parameter groups. With ``weights_only`` the weight decay is applied to the
+    weight matrices only: not to embedding tables, to parameters with one dimension (biases,
+    norm gains), to the Mamba-3 biases or to parameters that mamba_ssm marks
+    ``_no_weight_decay``."""
+    if not weights_only:
+        return [{"params": list(model.parameters()), "weight_decay": weight_decay}]
+    embeddings = {id(m.weight) for m in model.modules() if isinstance(m, torch.nn.Embedding)}
+    decay, no_decay = [], []
+    for name, param in model.named_parameters():
+        exempt = (param.ndim < 2 or id(param) in embeddings or name.endswith("_bias")
+                  or getattr(param, "_no_weight_decay", False))
+        (no_decay if exempt else decay).append(param)
+    return [{"params": decay, "weight_decay": weight_decay}, {"params": no_decay, "weight_decay": 0.0}]
 
 
 class BatchLoss(torch.nn.Module):
@@ -166,7 +182,10 @@ def parse_args():
                    help="the global batch, split evenly between the GPUs: parcel-sequences per step "
                         "(default: 512), or for meg-mamba-2 windows of all the parcels (default: 32)")
     p.add_argument("--lr", type=float, default=1e-4)
+    p.add_argument("--min-lr", type=float, default=0.0, help="learning rate at the end of the cosine")
     p.add_argument("--weight-decay", type=float, default=WEIGHT_DECAY)
+    p.add_argument("--decay-weights-only", action="store_true",
+                   help="apply the weight decay to weight matrices only, not to embeddings, biases or norm gains")
     p.add_argument("--warmup-steps", type=int, default=2000)
     p.add_argument("--epochs", type=int, default=3,
                    help="passes over the data; the learning rate decays to zero over the last one")
@@ -272,7 +291,8 @@ def main():
                   "n_parameters": n_params, "world_size": world_size, "mamba_ssm": mamba_ssm.__version__}
         (out / "training_config.json").write_text(json.dumps(record, indent=2))
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay, betas=BETAS)
+    optimizer = torch.optim.AdamW(parameter_groups(model, args.weight_decay, args.decay_weights_only),
+                                  lr=args.lr, betas=BETAS)
     steps_per_epoch = len(train_loader)
     total_steps = args.epochs * steps_per_epoch
 
@@ -296,7 +316,8 @@ def main():
         print(f"Resuming at epoch {start_epoch + 1}, step {start_it} (global_step {global_step})")
 
     print(f"{steps_per_epoch} steps/epoch, {args.warmup_steps} warmup steps, LR {args.lr} (warmup → "
-          f"constant, then cosine to zero from step {total_steps - steps_per_epoch} to {total_steps})")
+          f"constant, then cosine to {args.min_lr:g} from step "
+          f"{max(args.warmup_steps, total_steps - steps_per_epoch)} to {total_steps})")
 
     model.train()
     for epoch in range(start_epoch + 1, args.epochs + 1):  # epochs are 1-indexed
@@ -311,7 +332,7 @@ def main():
         # A resumed epoch has the same data order: skip the steps already taken
         for it, batch in enumerate(itertools.islice(train_loader, start_it, None), start_it):
             lr = get_lr((epoch - 1) * steps_per_epoch + it, args.warmup_steps, args.lr, total_steps,
-                        steps_per_epoch)
+                        steps_per_epoch, args.min_lr)
             for g in optimizer.param_groups:
                 g["lr"] = lr
 
